@@ -1322,3 +1322,315 @@ def test_stdio_mcp_server_starts_discovers_tools_and_stops(tmp_path) -> None:
         assert not provider._started_remote_clients
 
     asyncio.run(scenario())
+
+
+# Real provider and pool; only the external process/session boundary is replaced.
+class ProfileProcess:
+    def __init__(self, profile_id, pid, tools):
+        self.profile_id = profile_id
+        self.pid = pid
+        self.tools = tools
+        self.healthy = True
+        self.closed = False
+        self.calls = []
+        self.started = asyncio.Event()
+        self.release = None
+
+    async def list_tools(self):
+        from mcp.types import ListToolsResult, Tool
+
+        return ListToolsResult(
+            tools=[
+                Tool(name=name, description=name, inputSchema={"type": "object", "properties": {}})
+                for name in self.tools
+            ]
+        )
+
+    async def call_tool(self, name, arguments):
+        from mcp.types import CallToolResult, TextContent
+
+        self.calls.append(name)
+        self.started.set()
+        if self.release is not None:
+            await self.release.wait()
+        return CallToolResult(content=[TextContent(type="text", text=str(self.pid))])
+
+    async def aclose(self):
+        self.closed = True
+        self.healthy = False
+
+
+class ProfileProcessFactory:
+    def __init__(self, tools=("search_web", "capture_screenshot"), fail=None):
+        self.tools = tools
+        self.fail = fail
+        self.processes = []
+
+    async def start(self, profile, resources):
+        if profile.profile_id == self.fail:
+            raise RuntimeError("Profile readiness failed")
+        process = ProfileProcess(profile.profile_id, len(self.processes) + 101, self.tools)
+        self.processes.append(process)
+        return process
+
+
+def _profile_pool(factory, *, missing=False):
+    from dataclasses import replace
+
+    from hostpilot.sandbox.stdio_profiles import (
+        SAMPLE_STDIO_PROFILES,
+        StdioProfilePool,
+        StdioProfileResources,
+    )
+
+    # Harmless fixture limits, never sample defaults or measurements.
+    limits = StdioProfileResources(20, 100000000, 12, 1000000, 1, 1, 0.2, 1, 0.1, 1, 1)
+    profiles = {
+        key: replace(value, resources=limits) for key, value in SAMPLE_STDIO_PROFILES.items()
+    }
+    if missing:
+        del profiles["web-screenshot-capture"]
+    return StdioProfilePool(factory, profiles, generation=7)
+
+
+def _sample_config():
+    return RemoteMCPServerSettings(
+        name="web-screenshot",
+        transport="stdio",
+        command="npx",
+        args=("-y", "@jiyae/web-screenshot-mcp"),
+    )
+
+
+class ApproveProfileCall:
+    async def confirm(self, request):
+        from hostpilot.policy.confirmation import ConfirmationDecision
+
+        return ConfirmationDecision.APPROVED
+
+
+def test_sample_stdio_default_is_unavailable_without_constructing_generic_transport(monkeypatch):
+    def forbidden_transport(remote):
+        pytest.fail("Sample must never construct a generic STDIO transport")
+
+    monkeypatch.setattr("hostpilot.tools.mcp._remote_transport", forbidden_transport)
+
+    async def scenario():
+        provider = MCPToolProvider(FastMCP("local"), (), remote_servers=(_sample_config(),))
+        try:
+            assert await provider.start() == []
+            assert provider.registry.descriptors() == ()
+            assert provider.connections()[1].state is ToolConnectionState.FAILED
+            with pytest.raises(ToolDeniedError):
+                await provider.call_tool("web-screenshot_search_web", {}, budget=_budget())
+        finally:
+            await provider.aclose()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("bad", ["unknown", "duplicate", "mismatch", "probe", "missing"])
+def test_profile_discovery_fails_closed_atomically(bad):
+    tools = {
+        "unknown": ("search_web", "capture_screenshot", "execute_shell"),
+        "duplicate": ("search_web", "search_web", "capture_screenshot"),
+        "mismatch": ("some_other_tool",),
+    }.get(bad, ("search_web", "capture_screenshot"))
+    factory = ProfileProcessFactory(
+        tools, fail="web-screenshot-capture" if bad == "probe" else None
+    )
+
+    async def scenario():
+        pool = _profile_pool(factory, missing=bad == "missing")
+        provider = MCPToolProvider(
+            FastMCP("local"),
+            (),
+            remote_servers=(_sample_config(),),
+            stdio_profile_pool=pool,
+            stdio_profile_generation=7,
+        )
+        try:
+            assert await provider.start() == []
+            assert provider.registry.descriptors() == ()
+            assert provider.routing_table.routes == {}
+            assert provider.connections()[1].state is ToolConnectionState.FAILED
+        finally:
+            await provider.aclose()
+        assert all(process.closed for process in factory.processes)
+
+    asyncio.run(scenario())
+
+
+def test_profile_tools_use_distinct_mapped_processes_for_direct_and_model_calls():
+    async def scenario():
+        factory = ProfileProcessFactory()
+        pool = _profile_pool(factory)
+        provider = MCPToolProvider(
+            FastMCP("local"),
+            (),
+            remote_servers=(_sample_config(),),
+            stdio_profile_pool=pool,
+            stdio_profile_generation=7,
+        )
+        try:
+            tools = await provider.start()
+            assert [tool.name for tool in tools] == [
+                "web-screenshot_search_web",
+                "web-screenshot_capture_screenshot",
+            ]
+            assert len(factory.processes) == 2
+            search, capture = factory.processes
+            assert search.pid != capture.pid
+            with pytest.raises(ToolDeniedError):
+                await provider.call_tool("web-screenshot_search_web", {}, budget=_budget())
+            assert search.calls == capture.calls == []
+            assert (
+                await provider.call_tool(
+                    "web-screenshot_search_web",
+                    {},
+                    budget=_budget(),
+                    confirmation_provider=ApproveProfileCall(),
+                )
+                == "101"
+            )
+            assert (
+                await provider.call_tool(
+                    "web-screenshot_capture_screenshot",
+                    {},
+                    budget=_budget(),
+                    confirmation_provider=ApproveProfileCall(),
+                )
+                == "102"
+            )
+
+            async def forbidden_handler(request):
+                pytest.fail("Model calls must acquire their mapped profile, never captured session")
+
+            for name in ("capture_screenshot", "search_web"):
+                await provider._authorize_remote_tool(
+                    MCPToolCallRequest(
+                        name=name,
+                        args={},
+                        server_name="web-screenshot",
+                        runtime=SimpleNamespace(
+                            context={
+                                "budget": _budget(),
+                                "confirmation_provider": ApproveProfileCall(),
+                            }
+                        ),
+                    ),
+                    forbidden_handler,
+                )
+            assert search.profile_id == "web-screenshot-search"
+            assert capture.profile_id == "web-screenshot-capture"
+            for tool, expected_pid in zip(tools, ("101", "102"), strict=True):
+                content, _ = await tool.coroutine(
+                    runtime=SimpleNamespace(
+                        context={
+                            "budget": _budget(),
+                            "confirmation_provider": ApproveProfileCall(),
+                        }
+                    )
+                )
+                assert content[0]["text"] == expected_pid
+            assert search.calls == ["search_web", "search_web", "search_web"]
+            assert capture.calls == [
+                "capture_screenshot",
+                "capture_screenshot",
+                "capture_screenshot",
+            ]
+            with pytest.raises(ToolDeniedError):
+                await provider._authorize_remote_tool(
+                    MCPToolCallRequest(
+                        name="execute_shell",
+                        args={},
+                        server_name="web-screenshot",
+                        runtime=SimpleNamespace(context={"budget": _budget()}),
+                    ),
+                    forbidden_handler,
+                )
+        finally:
+            await provider.aclose()
+        assert all(process.closed for process in factory.processes)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("replacement", ["replace", "disable", "shutdown", "deadline"])
+def test_profile_provider_replacement_drains_active_calls_before_closing(replacement):
+    from hostpilot.orchestration.mcp_provider_host_plugin import MCPProviderHostPlugin
+
+    async def scenario():
+        factory = ProfileProcessFactory()
+        provider = MCPToolProvider(
+            FastMCP("local"),
+            (),
+            remote_servers=(_sample_config(),),
+            stdio_profile_pool=_profile_pool(factory),
+            stdio_profile_generation=7,
+        )
+        await provider.start()
+        process = factory.processes[0]
+        process.release = asyncio.Event()
+        plugin = MCPProviderHostPlugin(provider)
+        invocation = asyncio.create_task(
+            provider.call_tool(
+                "web-screenshot_search_web",
+                {},
+                budget=_budget(),
+                confirmation_provider=ApproveProfileCall(),
+            )
+        )
+        await process.started.wait()
+        candidate = (
+            MCPToolProvider(FastMCP("replacement"), ()) if replacement == "replace" else None
+        )
+        closure = asyncio.create_task(
+            plugin.stop(None) if replacement == "shutdown" else plugin.replace(candidate)
+        )
+        await asyncio.sleep(0.02)
+        assert not process.closed
+        assert not closure.done()
+        if replacement == "deadline":
+            with pytest.raises(asyncio.CancelledError):
+                await invocation
+        else:
+            process.release.set()
+            assert await invocation == "101"
+        await asyncio.wait_for(closure, 1)
+        assert all(p.closed for p in factory.processes)
+        with pytest.raises(ToolDeniedError):
+            await provider.call_tool("web-screenshot_search_web", {}, budget=_budget())
+        await plugin.replace(None)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("fault", ["missing", "swapped"])
+def test_incomplete_or_inconsistent_code_mapping_cannot_register_profile_tools(monkeypatch, fault):
+    mapping = {"web-screenshot_search_web": "web-screenshot-search"}
+    if fault == "swapped":
+        mapping = {
+            "web-screenshot_search_web": "web-screenshot-capture",
+            "web-screenshot_capture_screenshot": "web-screenshot-search",
+        }
+    monkeypatch.setattr("hostpilot.tools.mcp.SAMPLE_STDIO_TOOL_PROFILES", mapping)
+
+    async def scenario():
+        factory = ProfileProcessFactory()
+        provider = MCPToolProvider(
+            FastMCP("local"),
+            (),
+            remote_servers=(_sample_config(),),
+            stdio_profile_pool=_profile_pool(factory),
+            stdio_profile_generation=7,
+        )
+        try:
+            assert await provider.start() == []
+            assert provider.registry.descriptors() == ()
+            assert provider.routing_table.routes == {}
+            assert factory.processes == []
+        finally:
+            await provider.aclose()
+
+    asyncio.run(scenario())

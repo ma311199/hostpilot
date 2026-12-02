@@ -13,7 +13,7 @@ from uuid import uuid4
 from fastmcp import Client, FastMCP
 from fastmcp.client.transports import StdioTransport, StreamableHttpTransport
 from langchain_mcp_adapters.interceptors import MCPToolCallRequest
-from langchain_mcp_adapters.tools import load_mcp_tools
+from langchain_mcp_adapters.tools import convert_mcp_tool_to_langchain_tool, load_mcp_tools
 
 from hostpilot.budget import RequestBudget
 from hostpilot.config import RemoteMCPServerSettings, Settings
@@ -37,6 +37,11 @@ from hostpilot.sandbox import (
     SandboxBackendSet,
     WorkspaceSandboxBackend,
 )
+from hostpilot.sandbox.stdio_profiles import (
+    SAMPLE_STDIO_PROFILES,
+    StdioProfilePool,
+    finish_cleanup,
+)
 from hostpilot.tools.executor import (
     AsyncConfirmationProvider,
     RemoteToolOutcomeUnknownError,
@@ -57,7 +62,11 @@ from hostpilot.tools.registry import (
     ToolRegistry,
     ToolResultVerifier,
 )
-from hostpilot.tools.routing import MCPToolRoutingTable, RemoteToolRouteTable
+from hostpilot.tools.routing import (
+    SAMPLE_STDIO_TOOL_PROFILES,
+    MCPToolRoutingTable,
+    RemoteToolRouteTable,
+)
 
 _LOCAL_CONNECTION_KEY = "__hostpilot_builtin__"
 _MCP_LOCAL_DISCOVERY_TIMEOUT_SECONDS = 15
@@ -75,6 +84,8 @@ class MCPToolProvider:
         resources: tuple[Any, ...] = (),
         remote_servers: tuple[RemoteMCPServerSettings, ...] = (),
         remote_clients: Mapping[str, Any] | None = None,
+        stdio_profile_pool: StdioProfilePool | None = None,
+        stdio_profile_generation: int = 1,
         workspace: WorkspaceFiles | None = None,
         routing_table: RemoteToolRouteTable | None = None,
         sandboxed_environments: frozenset[ExecutionEnvironment] = frozenset(),
@@ -89,6 +100,16 @@ class MCPToolProvider:
         self.resources = resources
         self.client: Any = Client(server)
         self.remote_servers = remote_servers
+        self.stdio_profile_pool = stdio_profile_pool
+        self.stdio_profile_generation = stdio_profile_generation
+        self._profiled_servers = frozenset(
+            remote.name for remote in remote_servers if _uses_stdio_profiles(remote)
+        )
+        self._closing = False
+        self._close_task: asyncio.Task[None] | None = None
+        generic_servers = tuple(
+            remote for remote in remote_servers if not _uses_stdio_profiles(remote)
+        )
         if remote_clients is None:
             self.remote_clients = {
                 remote.name: Client(
@@ -96,10 +117,10 @@ class MCPToolProvider:
                     name=remote.name,
                     timeout=remote.timeout_seconds,
                 )
-                for remote in remote_servers
+                for remote in generic_servers
             }
         else:
-            if set(remote_clients) != {remote.name for remote in remote_servers}:
+            if set(remote_clients) != {remote.name for remote in generic_servers}:
                 raise ValueError("Remote MCP clients must match the configured server names.")
             self.remote_clients = dict(remote_clients)
         self.routing_table = routing_table if routing_table is not None else MCPToolRoutingTable()
@@ -255,8 +276,8 @@ class MCPToolProvider:
 
     async def start(self) -> list[Any]:
         """Connect configured MCP servers and load policy-intercepted Agent tools."""
-        if self._started:
-            raise RuntimeError("MCP tool provider is already started.")
+        if self._started or self._closing:
+            raise RuntimeError("MCP tool provider is already started or closed.")
         self._set_connection_status(_LOCAL_CONNECTION_KEY, ToolConnectionState.CONNECTING)
         try:
             await self.client.__aenter__()
@@ -299,7 +320,15 @@ class MCPToolProvider:
             raise
 
     async def aclose(self) -> None:
-        """Close the MCP session and any HTTP clients owned by its tools."""
+        """Drain isolated processes before closing other provider-owned resources."""
+        self._closing = True
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._close())
+        await finish_cleanup(self._close_task)
+
+    async def _close(self) -> None:
+        if self.stdio_profile_pool is not None:
+            await self.stdio_profile_pool.aclose()
         self._compensation_snapshots.clear()
         if self._started:
             try:
@@ -362,7 +391,7 @@ class MCPToolProvider:
         confirmation_provider: AsyncConfirmationProvider | None = None,
     ) -> str:
         """Run one router-selected tool through the same policy-first executor."""
-        if not self._started:
+        if not self._started or self._closing:
             raise ToolDeniedError("MCP tool provider is not started.")
 
         remote_route = self.routing_table.resolve(name)
@@ -371,6 +400,10 @@ class MCPToolProvider:
             if remote_route is None:
                 return await self.client.session.call_tool(name, dict(validated_arguments))
             server_name, remote_tool_name = remote_route
+            if server_name in self._profiled_servers:
+                return await self._invoke_profile_tool(
+                    name, server_name, remote_tool_name, validated_arguments
+                )
             return await self.remote_clients[server_name].session.call_tool(
                 remote_tool_name, dict(validated_arguments)
             )
@@ -441,6 +474,9 @@ class MCPToolProvider:
         """Discover each remote server and register its tools under unique names."""
         loaded_tools: list[Any] = []
         for remote in self.remote_servers:
+            if _uses_stdio_profiles(remote):
+                loaded_tools.extend(await self._load_profile_tools(remote))
+                continue
             client: Any = self.remote_clients[remote.name]
             self._set_connection_status(remote.name, ToolConnectionState.CONNECTING)
             try:
@@ -518,6 +554,101 @@ class MCPToolProvider:
             )
         return loaded_tools
 
+    async def _load_profile_tools(self, remote: RemoteMCPServerSettings) -> list[Any]:
+        """Publish a validated batch only after every mapped profile is ready."""
+        self._set_connection_status(remote.name, ToolConnectionState.CONNECTING)
+        try:
+            if self.stdio_profile_pool is None:
+                raise RuntimeError("STDIO profile readiness is unavailable")
+            expected_mapping = {
+                _remote_tool_name(remote.name, native_name): profile_id
+                for profile_id, profile in SAMPLE_STDIO_PROFILES.items()
+                for native_name in profile.tool_names
+            }
+            if SAMPLE_STDIO_TOOL_PROFILES != expected_mapping:
+                raise ValueError("STDIO tool assignments do not match trusted profiles")
+            pending_registrations = []
+            pending_routes: dict[str, tuple[str, str]] = {}
+            tools = []
+            known_names = {
+                name.removeprefix(remote.name + "_") for name in SAMPLE_STDIO_TOOL_PROFILES
+            }
+            for exposed_name, profile_id in SAMPLE_STDIO_TOOL_PROFILES.items():
+                native_name = exposed_name.removeprefix(remote.name + "_")
+                async with self.stdio_profile_pool.acquire(
+                    profile_id, self.stdio_profile_generation
+                ) as lease:
+                    discovered = await asyncio.wait_for(
+                        lease.list_tools(), timeout=remote.timeout_seconds
+                    )
+                    names = [tool.name for tool in discovered.tools]
+                    if (
+                        len(names) != len(set(names))
+                        or set(names) - known_names
+                        or native_name not in names
+                        or getattr(discovered, "nextCursor", None) is not None
+                    ):
+                        raise ValueError("STDIO profile discovery does not match trusted tools")
+                    remote_tool = next(
+                        tool for tool in discovered.tools if tool.name == native_name
+                    )
+                    pending_routes[exposed_name] = (remote.name, native_name)
+                    pending_registrations.append(
+                        _remote_tool_registration(remote, remote_tool, exposed_name)
+                    )
+                    # The interceptor always reacquires the mapped profile. Its
+                    # handler's captured discovery lease is never used to invoke.
+                    tools.append(
+                        convert_mcp_tool_to_langchain_tool(
+                            cast(Any, lease),
+                            remote_tool,
+                            server_name=remote.name,
+                            tool_name_prefix=True,
+                            tool_interceptors=[self._authorize_remote_tool],
+                            handle_tool_errors=False,
+                        )
+                    )
+            reserved = frozenset(item.name for item in self.registry.descriptors())
+            self.routing_table.validate_routes(pending_routes, reserved_names=reserved)
+            for registration in pending_registrations:
+                self.registry.register(registration)
+            self.routing_table.register_routes(pending_routes, reserved_names=reserved)
+        except asyncio.CancelledError:
+            self._set_connection_status(remote.name, ToolConnectionState.DISCONNECTED)
+            raise
+        except Exception as error:
+            self._set_connection_status(
+                remote.name, ToolConnectionState.FAILED, error_code=type(error).__name__
+            )
+            return []
+        self._set_connection_status(
+            remote.name, ToolConnectionState.CONNECTED, discovered_tool_count=len(tools)
+        )
+        return tools
+
+    async def _invoke_profile_tool(
+        self,
+        exposed_name: str,
+        server_name: str,
+        native_name: str,
+        arguments: Mapping[str, Any],
+    ) -> Any:
+        """Acquire the code-assigned capability only after governance allows a call."""
+        profile_id = SAMPLE_STDIO_TOOL_PROFILES.get(exposed_name)
+        if (
+            self._closing
+            or not self._started
+            or self.stdio_profile_pool is None
+            or profile_id is None
+            or server_name not in self._profiled_servers
+            or not self.routing_table.matches(exposed_name, server_name, native_name)
+        ):
+            raise ToolDeniedError("STDIO profile tool is unavailable.")
+        async with self.stdio_profile_pool.acquire(
+            profile_id, self.stdio_profile_generation
+        ) as lease:
+            return await lease.call_tool(native_name, dict(arguments))
+
     def _set_connection_status(
         self,
         connection_id: str,
@@ -550,6 +681,10 @@ class MCPToolProvider:
             raise ToolDeniedError("Remote MCP tool is not registered.")
 
         async def invoke(arguments: Mapping[str, Any]) -> Any:
+            if request.server_name in self._profiled_servers:
+                return await self._invoke_profile_tool(
+                    qualified_name, request.server_name, request.name, arguments
+                )
             return await handler(request.override(args=dict(arguments)))
 
         return await self._execute_remote_tool(
@@ -1265,8 +1400,15 @@ def build_retrieval_mcp_provider(
     )
 
 
+def _uses_stdio_profiles(remote: RemoteMCPServerSettings) -> bool:
+    """Reserve only the fixed sample STDIO server for code-owned capabilities."""
+    return remote.transport == "stdio" and remote.name == "web-screenshot"
+
+
 def _remote_transport(remote: RemoteMCPServerSettings) -> Any:
     """Build one transport without passing HostPilot secrets into child processes."""
+    if _uses_stdio_profiles(remote):
+        raise ValueError("The sample STDIO server requires a trusted profile lease")
     if remote.transport == "streamable_http":
         assert remote.url is not None
         return StreamableHttpTransport(
@@ -1344,7 +1486,9 @@ def _remote_tool_registration(
             access_summary=(
                 "MCP Server 自定义能力范围；"
                 + (
-                    "本机子进程与 HostPilot 共用当前 OS 用户权限，无 OS 沙箱。"
+                    "工具在代码指定的 Linux 隔离能力配置中运行。"
+                    if _uses_stdio_profiles(server)
+                    else "本机子进程与 HostPilot 共用当前 OS 用户权限，无 OS 沙箱。"
                     if server.transport == "stdio"
                     else "工具在远端运行，HostPilot 无法完整推断其副作用范围。"
                 )

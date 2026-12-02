@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from hostpilot.runtime import RuntimeContext, RuntimePluginSpec
@@ -18,6 +19,7 @@ class MCPProviderHostPlugin:
 
     def __init__(self, provider: Any) -> None:
         self._provider = provider
+        self._replacement_lock = asyncio.Lock()
 
     async def setup(self, context: RuntimeContext) -> None:
         context.services.register(self.service_id, self, owner=self.spec.plugin_id)
@@ -30,12 +32,14 @@ class MCPProviderHostPlugin:
         await self.replace(None)
 
     async def replace(self, provider: Any) -> None:
-        previous = self._provider
-        if previous is provider:
-            return
-        if previous is not None:
-            await previous.aclose()
-        self._provider = provider
+        # Serialize transitions so each displaced provider drains exactly once.
+        async with self._replacement_lock:
+            previous = self._provider
+            if previous is provider:
+                return
+            if previous is not None:
+                await previous.aclose()
+            self._provider = provider
 
     @property
     def provider(self) -> Any:

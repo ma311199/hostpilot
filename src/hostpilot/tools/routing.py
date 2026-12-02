@@ -6,6 +6,14 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Protocol
 
+# Capability selection belongs to trusted code, never remote metadata/settings.
+SAMPLE_STDIO_TOOL_PROFILES: Mapping[str, str] = MappingProxyType(
+    {
+        "web-screenshot_search_web": "web-screenshot-search",
+        "web-screenshot_capture_screenshot": "web-screenshot-capture",
+    }
+)
+
 RemoteToolRoute = tuple[str, str]
 
 
