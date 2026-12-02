@@ -157,6 +157,11 @@ from hostpilot.persistence import (
     WorkspaceConfigurationStoreFactory,
     open_sqlite_checkpointer,
 )
+from hostpilot.persistence.harness_configuration import (
+    HarnessConfigurationResponse,
+    configured_stdio_profiles,
+    stdio_mcp_profile_controls,
+)
 from hostpilot.persistence.sqlite_path import prepare_sqlite_database_path
 from hostpilot.policy.confirmation import ConfirmationDecision, ConfirmationRequest
 from hostpilot.routing import CommandRouter, Router
@@ -1122,30 +1127,39 @@ async def configure_routing_model(
 
 @router.get(
     "/harness/configuration",
-    response_model=HarnessConfiguration,
+    response_model=HarnessConfigurationResponse,
     tags=["configuration"],
 )
-async def get_harness_configuration(request: Request) -> HarnessConfiguration:
+async def get_harness_configuration(request: Request) -> HarnessConfigurationResponse:
     """Return active request limits and budgets without exposing credentials."""
-    return cast(HarnessConfiguration, request.app.state.harness_configuration)
+    configuration = cast(HarnessConfiguration, request.app.state.harness_configuration)
+    provider = request.app.state.mcp_provider
+    return HarnessConfigurationResponse(
+        **configuration.model_dump(),
+        stdio_mcp_profile_controls=stdio_mcp_profile_controls(
+            pool_available=getattr(provider, "stdio_profile_pool", None) is not None,
+            replacement_failed=request.app.state.stdio_profile_replacement_failed,
+        ),
+    )
 
 
 @router.put(
     "/harness/configuration",
-    response_model=HarnessConfiguration,
+    response_model=HarnessConfigurationResponse,
     tags=["configuration"],
 )
 async def configure_harness(
     configuration: HarnessConfiguration,
     request: Request,
-) -> HarnessConfiguration:
+) -> HarnessConfigurationResponse:
     """Persist and apply the complete validated Harness runtime configuration."""
     configure = cast(
         Callable[[HarnessConfiguration], Awaitable[HarnessConfiguration]],
         request.app.state.configure_harness_configuration,
     )
     try:
-        return await configure(configuration)
+        await configure(configuration)
+        return await get_harness_configuration(request)
     except (ValueError, RuntimeError) as error:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -2640,7 +2654,11 @@ def create_app(
         saved_harness_configuration = await harness_configuration_store.get()
         harness_configuration = saved_harness_configuration or (
             HarnessConfiguration.model_validate(
-                {field: getattr(app_settings, field) for field in HarnessConfiguration.model_fields}
+                {
+                    field: getattr(app_settings, field)
+                    for field in HarnessConfiguration.model_fields
+                    if hasattr(app_settings, field)
+                }
             )
         )
         app_settings = app_settings.model_copy(update=harness_configuration.model_dump())
@@ -2684,6 +2702,7 @@ def create_app(
         runtime_mcp_servers: dict[str, tuple[Any, ...]] = {"servers": app_settings.mcp_servers}
         application.state.skill_execution_modes = saved_skill_execution_modes
         application.state.skill_execution_store = skill_execution_store
+        application.state.stdio_profile_replacement_failed = False
         application.state.harness_configuration = harness_configuration
         application.state.harness_configuration_store = harness_configuration_store
         application.state.traces = trace_store
@@ -3077,7 +3096,32 @@ def create_app(
             nonlocal app_settings
             candidate_settings = app_settings.model_copy(update=configuration.model_dump())
             async with runtime_lock:
+                # Revalidate even instances supplied by an in-process caller: frozen
+                # Pydantic models still contain dictionaries that can be mutated.
+                configuration = HarnessConfiguration.model_validate(configuration.model_dump())
+                changed_profiles = (
+                    configuration.stdio_mcp_profiles
+                    != application.state.harness_configuration.stdio_mcp_profiles
+                )
                 await harness_configuration_store.save(configuration)
+                if changed_profiles:
+                    pool = getattr(mcp_provider, "stdio_profile_pool", None)
+                    if pool is not None:
+                        generation = mcp_provider.stdio_profile_generation + 1
+                        try:
+                            await pool.reconfigure(
+                                configured_stdio_profiles(configuration), generation=generation
+                            )
+                        except Exception:
+                            # No request may continue acquiring the old generation after
+                            # persisted replacement fails. Existing owners retain leases.
+                            # Skip the attempted generation too: a manager may
+                            # publish it before reporting a replacement failure.
+                            mcp_provider.stdio_profile_generation = generation + 1
+                            application.state.stdio_profile_replacement_failed = True
+                        else:
+                            mcp_provider.stdio_profile_generation = generation
+                            application.state.stdio_profile_replacement_failed = False
                 app_settings = candidate_settings
                 application.state.harness_configuration = configuration
                 application.state.settings = effective_mcp_settings()

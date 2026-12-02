@@ -4,10 +4,16 @@ import { onMounted, reactive, ref } from 'vue'
 import {
   getHarnessConfiguration,
   saveHarnessConfiguration,
+  stdioProfileIds,
   type HarnessConfiguration,
+  type HarnessConfigurationResponse,
+  type StdioProfileControls,
+  type StdioProfileId,
+  type StdioResourceField,
 } from './api/harness'
 
 const configuration = reactive<HarnessConfiguration>({
+  stdio_mcp_profiles: { 'web-screenshot-search': null, 'web-screenshot-capture': null },
   max_context_messages: 40,
   max_memory_context_chars: 16000,
   max_request_chars: 32000,
@@ -27,6 +33,20 @@ const configuration = reactive<HarnessConfiguration>({
   routing_max_plan_candidates: 5,
   routing_max_business_candidates: 32,
 })
+const profileControls = ref<Partial<Record<StdioProfileId, StdioProfileControls>>>({})
+const resourceLabels: Record<StdioResourceField, string> = {
+  cpu_quota_percent: 'CPU 配额（%）', memory_limit_bytes: '内存上限（字节）',
+  process_limit: '进程数上限', startup_timeout_seconds: '启动超时（秒）',
+  tool_timeout_seconds: '工具超时（秒）', max_concurrent_calls: '同时调用上限',
+  pool_size: '进程池大小',
+}
+
+function applyResponse(response: HarnessConfigurationResponse): void {
+  const { stdio_mcp_profile_controls, ...values } = response
+  Object.assign(configuration, values)
+  profileControls.value = stdio_mcp_profile_controls ?? {}
+}
+
 const loading = ref(true)
 const saving = ref(false)
 const errorMessage = ref('')
@@ -34,7 +54,7 @@ const successMessage = ref('')
 
 onMounted(async () => {
   try {
-    Object.assign(configuration, await getHarnessConfiguration())
+    applyResponse(await getHarnessConfiguration())
   } catch (error) {
     errorMessage.value = messageFor(error)
   } finally {
@@ -44,12 +64,26 @@ onMounted(async () => {
 
 async function save(): Promise<void> {
   if (saving.value) return
+  for (const id of stdioProfileIds) {
+    const values = configuration.stdio_mcp_profiles[id]
+    for (const [field, bound] of Object.entries(profileControls.value[id]?.bounds ?? {})) {
+      const value = values?.[field as StdioResourceField]
+      if (value === undefined || !Number.isFinite(value) || value < bound.minimum
+        || value > bound.maximum || (bound.integer && !Number.isInteger(value))) {
+        errorMessage.value = '资源设置必须位于已验证的范围内。'
+        return
+      }
+    }
+  }
   saving.value = true
   errorMessage.value = ''
   successMessage.value = ''
   try {
-    Object.assign(configuration, await saveHarnessConfiguration({ ...configuration }))
-    successMessage.value = 'Harness 配置已保存，并立即应用于后续请求。'
+    applyResponse(await saveHarnessConfiguration({ ...configuration }))
+    successMessage.value = Object.values(profileControls.value).some(
+      (controls) => controls.reason?.includes('更新失败'),
+    ) ? 'Harness 配置已保存；进程池更新失败，相关能力暂不可用。'
+      : 'Harness 配置已保存，并立即应用于后续请求。'
   } catch (error) {
     errorMessage.value = messageFor(error)
   } finally {
@@ -329,6 +363,43 @@ function messageFor(error: unknown): string {
         </label>
       </details>
 
+      <details class="harness-settings-group">
+        <summary class="harness-settings-group-heading">
+          <h2>隔离 STDIO MCP 资源</h2>
+          <p>仅显示已测量并验证的资源范围；未验证的能力保持不可用。</p>
+        </summary>
+        <section
+          v-for="id in stdioProfileIds"
+          :key="id"
+          class="harness-profile"
+          :aria-label="id"
+        >
+          <h3>{{ id }}</h3>
+          <p v-if="!profileControls[id]?.available">
+            {{ profileControls[id]?.reason || '缺少已验证的资源边界；当前不可用。' }}
+          </p>
+          <template v-if="configuration.stdio_mcp_profiles[id]">
+            <label
+              v-for="(bound, field) in profileControls[id]?.bounds"
+              :key="field"
+            >
+              <span>{{ resourceLabels[field] }}</span>
+              <input
+                v-if="bound"
+                v-model.number="configuration.stdio_mcp_profiles[id]![field]"
+                :data-stdio-profile="id"
+                :aria-label="`${id} ${resourceLabels[field]}`"
+                type="number"
+                :min="bound.minimum"
+                :max="bound.maximum"
+                :step="bound.integer ? 1 : 'any'"
+                required
+              >
+            </label>
+          </template>
+        </section>
+      </details>
+
       <div class="harness-settings-footer">
         <p>模型连接与 API Key 在“模型配置”中管理；MCP Server 在“MCP 连接”中管理。</p>
         <button
@@ -427,6 +498,11 @@ function messageFor(error: unknown): string {
   color: #263b30;
   font-size: 13px;
 }
+
+.harness-profile { min-width: 0; }
+.harness-profile h3 { font-size: 14px; overflow-wrap: anywhere; }
+.harness-profile p { font-size: 13px; line-height: 1.7; }
+.harness-profile label { margin-top: 12px; }
 
 .harness-settings-footer {
   display: flex;
