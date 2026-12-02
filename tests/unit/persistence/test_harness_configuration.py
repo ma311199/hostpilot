@@ -207,3 +207,19 @@ def test_stdio_profiles_validate_measured_bounds_and_atomic_reload(tmp_path, mon
                     "web-screenshot-search": {**values, field: invalid},
                 }
             )
+
+
+def test_stdio_measured_null_restores_trusted_defaults(monkeypatch) -> None:
+    """Null cannot disable a measured profile while retaining available controls."""
+    measured_profiles(monkeypatch)
+    configuration = HarnessConfiguration(
+        stdio_mcp_profiles={
+            "web-screenshot-search": None,
+            "web-screenshot-capture": None,
+        }
+    )
+    resources = configuration.stdio_mcp_profiles["web-screenshot-search"]
+    assert resources is not None
+    assert resources.cpu_quota_percent == 10
+    assert resources.memory_limit_bytes == 1024
+    assert configuration.stdio_mcp_profiles["web-screenshot-capture"] is None

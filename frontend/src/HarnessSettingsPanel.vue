@@ -66,6 +66,9 @@ async function save(): Promise<void> {
   if (saving.value) return
   for (const id of stdioProfileIds) {
     const values = configuration.stdio_mcp_profiles[id]
+    // Unset records from older responses have no editable controls. The backend
+    // restores trusted defaults for measured profiles when this null is saved.
+    if (!values) continue
     for (const [field, bound] of Object.entries(profileControls.value[id]?.bounds ?? {})) {
       const value = values?.[field as StdioResourceField]
       if (value === undefined || !Number.isFinite(value) || value < bound.minimum

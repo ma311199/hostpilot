@@ -3611,3 +3611,119 @@ def test_harness_stdio_failed_persistence_does_not_publish_generation(
         assert "private-store-secret" not in response.text
         assert client.get("/api/v1/harness/configuration").json() == initial
         assert client.app.state.mcp_provider.stdio_profile_generation == 1
+
+
+@pytest.mark.parametrize("replacement_fails", [False, True])
+def test_harness_stdio_cancellation_finishes_saved_transition_before_propagation(
+    tmp_path,
+    trusted_stdio_test_profile,
+    replacement_fails,
+) -> None:
+    """Cancellation must never leave persisted restrictions behind active admission."""
+    from hostpilot.persistence.harness_configuration import HarnessConfiguration
+    from hostpilot.sandbox.stdio_profiles import StdioProfilePool
+
+    class Lease:
+        healthy = True
+
+        async def aclose(self):
+            pass
+
+    class Factory:
+        async def start(self, profile, resources):
+            return Lease()
+
+    settings = Settings(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory")
+    with TestClient(create_app(settings)) as client:
+
+        async def scenario():
+            reached_replacement = asyncio.Event()
+            publish = asyncio.Event()
+
+            class WaitingPool(StdioProfilePool):
+                async def reconfigure(self, profiles, *, generation):
+                    reached_replacement.set()
+                    await publish.wait()
+                    if replacement_fails:
+                        raise RuntimeError("private-replacement-failure")
+                    await super().reconfigure(profiles, generation=generation)
+
+            provider = client.app.state.mcp_provider
+            provider.stdio_profile_pool = WaitingPool(
+                Factory(),
+                trusted_stdio_test_profile,
+                generation=1,
+            )
+            values = client.app.state.harness_configuration.model_dump()
+            values["stdio_mcp_profiles"]["web-screenshot-search"]["cpu_quota_percent"] = 20
+            operation = asyncio.create_task(
+                client.app.state.configure_harness_configuration(
+                    HarnessConfiguration.model_validate(values),
+                )
+            )
+            await reached_replacement.wait()
+            saved = await client.app.state.harness_configuration_store.get()
+            assert saved.stdio_mcp_profiles["web-screenshot-search"].cpu_quota_percent == 20
+            operation.cancel()
+            await asyncio.sleep(0)
+            operation.cancel()
+            await asyncio.sleep(0)
+            publish.set()
+            with pytest.raises(asyncio.CancelledError):
+                await operation
+            active = client.app.state.harness_configuration
+            assert active.stdio_mcp_profiles["web-screenshot-search"].cpu_quota_percent == 20
+            if replacement_fails:
+                assert provider.stdio_profile_generation == 3
+                assert client.app.state.stdio_profile_replacement_failed is True
+                with pytest.raises(RuntimeError, match="unavailable"):
+                    async with provider.stdio_profile_pool.acquire(
+                        "web-screenshot-search",
+                        provider.stdio_profile_generation,
+                    ):
+                        pytest.fail("Cancelled failed replacement admitted a lease")
+            else:
+                assert provider.stdio_profile_generation == 2
+                assert client.app.state.stdio_profile_replacement_failed is False
+                with pytest.raises(RuntimeError, match="unavailable"):
+                    async with provider.stdio_profile_pool.acquire("web-screenshot-search", 1):
+                        pytest.fail("Cancelled update left old generation available")
+                async with provider.stdio_profile_pool.acquire("web-screenshot-search", 2):
+                    pass
+
+        client.portal.call(scenario)
+
+
+def test_harness_stdio_null_restores_measured_defaults_and_allows_unrelated_save(
+    tmp_path,
+    trusted_stdio_test_profile,
+) -> None:
+    from hostpilot.sandbox.stdio_profiles import StdioProfilePool
+
+    settings = Settings(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory")
+    with TestClient(create_app(settings)) as client:
+        client.app.state.mcp_provider.stdio_profile_pool = StdioProfilePool(
+            None,
+            trusted_stdio_test_profile,
+            generation=1,
+        )
+        response = client.put(
+            "/api/v1/harness/configuration",
+            json={
+                "request_token_budget": 1234,
+                "stdio_mcp_profiles": {"web-screenshot-search": None},
+            },
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["stdio_mcp_profiles"]["web-screenshot-search"] is not None
+        assert body["stdio_mcp_profiles"]["web-screenshot-search"]["cpu_quota_percent"] == 10
+        assert body["stdio_mcp_profiles"]["web-screenshot-capture"] is None
+        assert body["stdio_mcp_profile_controls"]["web-screenshot-search"]["available"] is True
+        saved = asyncio.run(client.app.state.harness_configuration_store.get())
+        assert saved.stdio_mcp_profiles["web-screenshot-search"].cpu_quota_percent == 10
+        configuration = {k: v for k, v in body.items() if k != "stdio_mcp_profile_controls"}
+        configuration["request_token_budget"] = 2345
+        updated = client.put("/api/v1/harness/configuration", json=configuration)
+        assert updated.status_code == 200
+        assert updated.json()["request_token_budget"] == 2345

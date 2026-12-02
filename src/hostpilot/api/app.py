@@ -168,6 +168,7 @@ from hostpilot.routing import CommandRouter, Router
 from hostpilot.runtime import RuntimeContext, RuntimeHost
 from hostpilot.runtime.context import TaskCacheApprovalRequest, TaskCacheDecision
 from hostpilot.sandbox import SandboxBackendFactory, SandboxBackendSet
+from hostpilot.sandbox.stdio_profiles import finish_cleanup
 from hostpilot.skills.plan_plugins import PlanComponentRegistry
 from hostpilot.tools.executor import (
     AsyncConfirmationProvider,
@@ -3093,61 +3094,69 @@ def create_app(
         async def configure_harness_runtime(
             configuration: HarnessConfiguration,
         ) -> HarnessConfiguration:
-            nonlocal app_settings
-            candidate_settings = app_settings.model_copy(update=configuration.model_dump())
             async with runtime_lock:
                 # Revalidate even instances supplied by an in-process caller: frozen
                 # Pydantic models still contain dictionaries that can be mutated.
                 configuration = HarnessConfiguration.model_validate(configuration.model_dump())
-                changed_profiles = (
-                    configuration.stdio_mcp_profiles
-                    != application.state.harness_configuration.stdio_mcp_profiles
-                )
-                await harness_configuration_store.save(configuration)
-                if changed_profiles:
-                    pool = getattr(mcp_provider, "stdio_profile_pool", None)
-                    if pool is not None:
-                        generation = mcp_provider.stdio_profile_generation + 1
-                        try:
-                            await pool.reconfigure(
-                                configured_stdio_profiles(configuration), generation=generation
-                            )
-                        except Exception:
-                            # No request may continue acquiring the old generation after
-                            # persisted replacement fails. Existing owners retain leases.
-                            # Skip the attempted generation too: a manager may
-                            # publish it before reporting a replacement failure.
-                            mcp_provider.stdio_profile_generation = generation + 1
-                            application.state.stdio_profile_replacement_failed = True
-                        else:
-                            mcp_provider.stdio_profile_generation = generation
-                            application.state.stdio_profile_replacement_failed = False
-                app_settings = candidate_settings
-                application.state.harness_configuration = configuration
-                application.state.settings = effective_mcp_settings()
-                runtime_context.tasks.configure_result_history(
-                    configuration.plan_result_history_limit,
-                    configuration.plan_result_history_max_chars,
-                )
-                memory_controller.max_recall_chars = configuration.max_memory_context_chars
-                if chat_service is not None:
-                    chat_service.budget_limits = BudgetLimits(
-                        total_tokens=configuration.request_token_budget,
-                        tool_calls=configuration.request_tool_call_budget,
-                        retrieval_calls=configuration.request_retrieval_call_budget,
-                        timeout_seconds=configuration.request_timeout_seconds,
+
+                async def persist_and_apply() -> HarnessConfiguration:
+                    nonlocal app_settings
+                    candidate_settings = app_settings.model_copy(update=configuration.model_dump())
+                    changed_profiles = (
+                        configuration.stdio_mcp_profiles
+                        != application.state.harness_configuration.stdio_mcp_profiles
                     )
-                    chat_service.max_request_chars = configuration.max_request_chars
-                    chat_service.context_builder.max_messages = configuration.max_context_messages
-                    chat_service.context_builder.max_memory_chars = (
-                        configuration.max_memory_context_chars
+                    await harness_configuration_store.save(configuration)
+                    if changed_profiles:
+                        pool = getattr(mcp_provider, "stdio_profile_pool", None)
+                        if pool is not None:
+                            generation = mcp_provider.stdio_profile_generation + 1
+                            try:
+                                await pool.reconfigure(
+                                    configured_stdio_profiles(configuration), generation=generation
+                                )
+                            except Exception:
+                                # No request may continue acquiring the old generation after
+                                # persisted replacement fails. Existing owners retain leases.
+                                # Skip the attempted generation too: a manager may
+                                # publish it before reporting a replacement failure.
+                                mcp_provider.stdio_profile_generation = generation + 1
+                                application.state.stdio_profile_replacement_failed = True
+                            else:
+                                mcp_provider.stdio_profile_generation = generation
+                                application.state.stdio_profile_replacement_failed = False
+                    app_settings = candidate_settings
+                    application.state.harness_configuration = configuration
+                    application.state.settings = effective_mcp_settings()
+                    runtime_context.tasks.configure_result_history(
+                        configuration.plan_result_history_limit,
+                        configuration.plan_result_history_max_chars,
                     )
-                    chat_service.output_processor.max_chars = configuration.max_response_chars
-                if runtime is not None:
-                    configure_runtime = getattr(runtime, "configure_harness", None)
-                    if callable(configure_runtime):
-                        configure_runtime(configuration.model_dump())
-            return configuration
+                    memory_controller.max_recall_chars = configuration.max_memory_context_chars
+                    if chat_service is not None:
+                        chat_service.budget_limits = BudgetLimits(
+                            total_tokens=configuration.request_token_budget,
+                            tool_calls=configuration.request_tool_call_budget,
+                            retrieval_calls=configuration.request_retrieval_call_budget,
+                            timeout_seconds=configuration.request_timeout_seconds,
+                        )
+                        chat_service.max_request_chars = configuration.max_request_chars
+                        chat_service.context_builder.max_messages = (
+                            configuration.max_context_messages
+                        )
+                        chat_service.context_builder.max_memory_chars = (
+                            configuration.max_memory_context_chars
+                        )
+                        chat_service.output_processor.max_chars = configuration.max_response_chars
+                    if runtime is not None:
+                        configure_runtime = getattr(runtime, "configure_harness", None)
+                        if callable(configure_runtime):
+                            configure_runtime(configuration.model_dump())
+                    return configuration
+
+                # Once saving starts, finish the saved generation and active-state
+                # publication before propagating cancellation to the request owner.
+                return await finish_cleanup(persist_and_apply())
 
         application.state.configure_harness_configuration = configure_harness_runtime
 

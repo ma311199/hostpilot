@@ -147,11 +147,16 @@ class HarnessConfiguration(BaseModel):
     @model_validator(mode="after")
     def validate_stdio_profiles(self) -> Self:
         """Validate all overrides against host evidence before any persistence/apply."""
-        merged = default_stdio_mcp_profiles()
-        merged.update(self.stdio_mcp_profiles)
+        defaults = default_stdio_mcp_profiles()
+        merged = {**defaults, **self.stdio_mcp_profiles}
         for name, values in merged.items():
             if values is None:
-                continue
+                # Null resets a measured profile to its trusted defaults. Profiles
+                # without measurements remain unset and cannot be enabled here.
+                values = defaults[name]
+                merged[name] = values
+                if values is None:
+                    continue
             profile = SAMPLE_STDIO_PROFILES[name]
             if profile.resources is None or profile.verification is None:
                 raise ValueError("STDIO profile resource controls are unavailable")

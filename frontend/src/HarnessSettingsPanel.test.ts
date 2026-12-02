@@ -149,3 +149,41 @@ it('edits only measured controls, validates bounds and uses saved response value
   wrapper.unmount()
   vi.unstubAllGlobals()
 })
+
+
+it('allows unrelated saves when a legacy measured resource record is null', async () => {
+  const resourceDefaults = {
+    cpu_quota_percent: 10, memory_limit_bytes: 1024, process_limit: 2,
+    startup_timeout_seconds: 1, tool_timeout_seconds: 2, max_concurrent_calls: 1, pool_size: 1,
+  }
+  const body = { ...defaults,
+    stdio_mcp_profiles: { 'web-screenshot-search': null, 'web-screenshot-capture': null },
+    stdio_mcp_profile_controls: {
+      'web-screenshot-search': { available: false, reason: '资源未设置', bounds: {
+        cpu_quota_percent: { minimum: 10, maximum: 20, integer: true },
+      } },
+      'web-screenshot-capture': { available: false, reason: '未验证', bounds: {} },
+    },
+  }
+  const fetchMock = vi.fn().mockImplementation((_: string, init?: RequestInit) => Promise.resolve(
+    new Response(JSON.stringify(init?.method === 'PUT' ? {
+      ...body, request_token_budget: 1234,
+      stdio_mcp_profiles: { ...body.stdio_mcp_profiles, 'web-screenshot-search': resourceDefaults },
+    } : body), { status: 200 }),
+  ))
+  vi.stubGlobal('fetch', fetchMock)
+  const wrapper = mount(HarnessSettingsPanel)
+  await flushPromises()
+  expect(wrapper.findAll('input[data-stdio-profile]')).toHaveLength(0)
+  await wrapper.get('input[aria-label="Token 预算"]').setValue('1234')
+  await wrapper.get('form').trigger('submit')
+  await flushPromises()
+  expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+  const sent = JSON.parse(fetchMock.mock.calls[1]?.[1]?.body as string)
+  expect(sent.request_token_budget).toBe(1234)
+  expect(sent.stdio_mcp_profiles['web-screenshot-search']).toBeNull()
+  expect((wrapper.get('input[data-stdio-profile="web-screenshot-search"]').element as HTMLInputElement)
+    .value).toBe('10')
+  wrapper.unmount()
+  vi.unstubAllGlobals()
+})
