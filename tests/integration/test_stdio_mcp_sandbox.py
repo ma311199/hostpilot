@@ -440,3 +440,266 @@ def test_isolated_python_and_pinned_node_use_only_unix_broker(tmp_path, monkeypa
             )
 
     asyncio.run(scenario())
+
+
+# These fixtures run a tiny protocol server, never the configured sample package.
+# The test controller verifies lifecycle plumbing only: it deliberately supplies
+# no aggregate resource enforcement and therefore is not host readiness evidence.
+@pytest.mark.parametrize(
+    "lifecycle",
+    ["normal", "startup_timeout", "startup_cancel", "startup_exit", "factory_close_start"],
+)
+def test_profile_factory_runs_harmless_protocol_fixture_and_reaps(tmp_path, monkeypatch, lifecycle):
+    import hashlib
+    import os
+    from dataclasses import replace
+    from pathlib import Path
+
+    from hostpilot.sandbox.stdio_process import StdioProcessFactory, StdioSandboxUnavailable
+    from hostpilot.sandbox.stdio_profiles import (
+        StdioArtifact,
+        StdioProfileResources,
+        StdioProfileVerification,
+        StdioRuntimeArtifacts,
+        StdioSandboxProfile,
+    )
+
+    bwrap, node = shutil.which("bwrap"), shutil.which("node")
+    if not bwrap or not node:
+        pytest.skip("Requires Bubblewrap and pinned Node")
+    if subprocess.check_output([node, "--version"], text=True).strip() != VERIFIED_NODE_VERSION:
+        pytest.skip("Requires verified Node version")
+    probe = subprocess.run(
+        [
+            bwrap,
+            "--unshare-all",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--ro-bind",
+            "/lib",
+            "/lib",
+            "--ro-bind",
+            "/lib64",
+            "/lib64",
+            "/usr/bin/true",
+        ],
+        capture_output=True,
+    )
+    if probe.returncode:
+        pytest.skip("Bubblewrap namespaces unavailable")
+    store = tmp_path / "store"
+    node_root, package_root, edge_root = (store / name for name in ("node", "package", "edge"))
+    for directory in (node_root, package_root, edge_root):
+        directory.mkdir(parents=True)
+    shutil.copyfile(Path(node).resolve(), node_root / "node")
+    (node_root / "node").chmod(0o700)
+    (edge_root / "msedge").write_text(
+        "#!/runtime/node/node\nconsole.log(JSON.stringify(process.argv.slice(2)))"
+    )
+    (edge_root / "msedge").chmod(0o700)
+    (package_root / "server.js").write_text(r"""
+const readline = require('node:readline');
+const {execFileSync} = require('node:child_process');
+const fs = require('node:fs');
+const rl = readline.createInterface({input: process.stdin});
+rl.on('line', async line => {
+  const m = JSON.parse(line);
+  if (!Object.hasOwn(m, 'id')) return;
+  let result;
+  if (m.method === 'initialize' && process.env.FIXTURE_MODE === 'startup_exit') process.exit(1);
+  if (m.method === 'initialize' && process.env.FIXTURE_MODE?.startsWith('startup_')) return;
+  if (m.method === 'initialize' && process.env.FIXTURE_MODE === 'factory_close_start') return;
+  if (m.method === 'initialize') result = {protocolVersion: '2025-03-26',
+    capabilities: {tools: {}}, serverInfo: {name: 'harmless-fixture', version: '1'}};
+  else if (m.method === 'tools/list') result = {tools: [
+    {name: 'fixture_tool', inputSchema: {type: 'object'}},
+    {name: 'unassigned', inputSchema: {type: 'object'}}]};
+  else if (m.method === 'tools/call') {
+    if (m.params.arguments?.hang) return;
+    if (m.params.arguments?.fail) {
+      console.log(JSON.stringify({jsonrpc: '2.0', id: m.id, result: {isError: true, content: []}}));
+      return;
+    }
+    try {await fetch('https://fixture-denied.example/',
+      {signal: AbortSignal.timeout(200)});} catch {}
+    const args = JSON.parse(execFileSync(process.env.EDGE_PATH,
+      ['--headless', 'https://fixture.example/'], {encoding: 'utf8'}));
+    let blocked = false;
+    try {execFileSync(process.env.EDGE_PATH, ['--proxy-server=http://evil']);}
+    catch (e) {blocked = e.status === 64;}
+    let direct = false;
+    const net = require('node:net');
+    try {await new Promise((resolve, reject) => {
+      const s = net.connect({host: '1.1.1.1', port: 443});
+      s.on('connect', () => {s.destroy(); resolve();}); s.on('error', reject);
+    }); direct = true;} catch {}
+    result = {content: [{type: 'text', text: JSON.stringify({args, blocked, direct,
+      secret: process.env.FIXTURE_TOKEN === 'fixture-value',
+      unrelated: Object.hasOwn(process.env, 'UNRELATED_HOST_SECRET'),
+      privateHome: process.env.HOME === '/tmp',
+      hostFile: fs.existsSync('/home/mameng/.config'),
+      proxy: process.env.HTTPS_PROXY.startsWith('http://127.0.0.1:')})}]};
+  } else result = {};
+  console.log(JSON.stringify({jsonrpc: '2.0', id: m.id, result}));
+});
+""")
+
+    def artifact(path):
+        return StdioArtifact(
+            path,
+            {
+                str(p.relative_to(path)): hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in path.iterdir()
+            },
+        )
+
+    limits = StdioProfileResources(
+        cpu_percent=20,
+        memory_bytes=100000000,
+        max_processes=12,
+        temporary_bytes=1000000,
+        startup_timeout=5,
+        call_timeout=0.5,
+        acquisition_timeout=0.2,
+        cleanup_timeout=2,
+        drain_timeout=0.1,
+        pool_size=1,
+        concurrency=1,
+    )
+    if lifecycle == "startup_timeout":
+        limits = replace(limits, startup_timeout=0.3)
+    profile = StdioSandboxProfile(
+        "harmless-capture",
+        frozenset({"fixture_tool"}),
+        runtime=StdioRuntimeArtifacts(
+            artifact(node_root), artifact(package_root), artifact(edge_root)
+        ),
+        resources=limits,
+        requires_browser=True,
+        secret_names=frozenset({"FIXTURE_TOKEN", "FIXTURE_MODE"}),
+        verification=StdioProfileVerification(
+            "test-fixture-only", "fixture-controller", limits, limits
+        ),
+    )
+    boundaries = []
+
+    class Boundary:
+        closed = False
+
+        def wrap_command(self, command):
+            return command
+
+        async def aclose(self):
+            self.closed = True
+
+    class Controller:
+        controller_id = "fixture-controller"
+        supported_dimensions = frozenset({"cpu", "memory", "pids", "temporary_storage"})
+
+        async def unavailable_reason(self):
+            return None
+
+        async def prepare(self, resources):
+            boundary = Boundary()
+            boundaries.append(boundary)
+            return boundary
+
+    monkeypatch.setenv("UNRELATED_HOST_SECRET", "must-not-enter")
+
+    async def scenario():
+        spawned = asyncio.Event()
+        processes = []
+        original_spawn = asyncio.create_subprocess_exec
+
+        async def observe_spawn(*args, **kwargs):
+            process = await original_spawn(*args, **kwargs)
+            processes.append(process)
+            spawned.set()
+            return process
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", observe_spawn)
+        loop = asyncio.get_running_loop()
+        original_resolver = loop.getaddrinfo
+        denied_lookups = []
+
+        async def resolve(host, port, **kwargs):
+            if host == "fixture-denied.example":
+                denied_lookups.append(host)
+                return [
+                    (
+                        socket.AF_INET,
+                        socket.SOCK_STREAM,
+                        socket.IPPROTO_TCP,
+                        "",
+                        ("127.0.0.1", port),
+                    )
+                ]
+            return await original_resolver(host, port, **kwargs)
+
+        monkeypatch.setattr(loop, "getaddrinfo", resolve)
+        broker = UnixSocketEgressBroker(tmp_path / "factory-broker.sock")
+        factory = StdioProcessFactory(artifact_root=store, controller=Controller(), egress=broker)
+        try:
+            if lifecycle != "normal":
+                task = asyncio.create_task(
+                    factory.start(profile, limits, secrets={"FIXTURE_MODE": lifecycle})
+                )
+                await asyncio.wait_for(spawned.wait(), limits.startup_timeout + 1)
+                if lifecycle == "startup_cancel":
+                    task.cancel()
+                if lifecycle == "factory_close_start":
+                    await factory.aclose()
+                    assert task.done(), "factory shutdown returned before starting process reaped"
+                expected = (
+                    TimeoutError
+                    if lifecycle == "startup_timeout"
+                    else StdioSandboxUnavailable
+                    if lifecycle == "startup_exit"
+                    else asyncio.CancelledError
+                )
+                with pytest.raises(expected):
+                    await task
+                assert boundaries[-1].closed
+                assert processes[-1].returncode is not None
+                with pytest.raises(ProcessLookupError):
+                    os.kill(processes[-1].pid, 0)
+                return
+            lease = await factory.start(profile, limits, secrets={"FIXTURE_TOKEN": "fixture-value"})
+            tools = await lease.list_tools()
+            assert [t.name for t in tools.tools] == ["fixture_tool"]
+            with pytest.raises(PermissionError):
+                await lease.call_tool("unassigned", {})
+            result = await lease.call_tool("fixture_tool", {})
+            value = json.loads(result.content[0].text)
+            assert denied_lookups == ["fixture-denied.example"]
+            assert value["blocked"] and not value["direct"]
+            assert value["secret"] and not value["unrelated"]
+            assert value["privateHome"] and not value["hostFile"] and value["proxy"]
+            args = value["args"]
+            assert "--disable-quic" in args
+            assert "--proxy-bypass-list=<-loopback>" in args
+            assert "--force-webrtc-ip-handling-policy=disable_non_proxied_udp" in args
+            assert "--user-data-dir=/tmp/edge-profile" in args
+            assert any(a.startswith("--proxy-server=http://127.0.0.1:") for a in args)
+            pid = lease.pid
+            with pytest.raises(TimeoutError):
+                await lease.call_tool("fixture_tool", {"hang": True})
+            assert not lease.healthy and boundaries[-1].closed
+            with pytest.raises(ProcessLookupError):
+                os.kill(pid, 0)
+            lease = await factory.start(profile, limits)
+            call = asyncio.create_task(lease.call_tool("fixture_tool", {"hang": True}))
+            await asyncio.sleep(0.02)
+            call.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await call
+            assert not lease.healthy and boundaries[-1].closed
+            lease = await factory.start(profile, limits)
+            failed = await lease.call_tool("fixture_tool", {"fail": True})
+            assert failed.isError and not lease.healthy and boundaries[-1].closed
+        finally:
+            await factory.aclose()
+        assert not broker.socket_path.exists()
+
+    asyncio.run(scenario())
