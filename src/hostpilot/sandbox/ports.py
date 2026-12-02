@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from hostpilot.sandbox.linux import SandboxRunResult
@@ -77,3 +78,14 @@ class LinuxSandboxBackendFactory:
             javascript=LinuxJavaScriptSandbox(),
             shell=LinuxShellSandbox(),
         )
+
+
+class StdioEgressService(Protocol):
+    """Process-scoped Unix-socket egress boundary supplied to isolated launchers."""
+
+    @property
+    def socket_path(self) -> Path: ...
+
+    async def start(self) -> None: ...
+
+    async def aclose(self) -> None: ...
