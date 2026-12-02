@@ -16,6 +16,7 @@ from pathlib import Path
 from types import TracebackType
 
 _HEADER_LIMIT = 8192
+_STREAM_CLOSE_TIMEOUT = 0.25
 # These special-purpose destinations are not safe Internet endpoints. Explicit
 # exclusions keep the boundary stable across Python's changing IANA tables.
 _DENIED_NETWORKS = tuple(
@@ -222,15 +223,26 @@ class UnixSocketEgressBroker:
                 except (OSError, TimeoutError):
                     pass
         finally:
-            for stream in (upstream, writer):
-                if stream is not None:
-                    stream.close()
-            for stream in (upstream, writer):
-                if stream is not None:
-                    try:
-                        await stream.wait_closed()
-                    except OSError:
-                        pass
+            streams = tuple(stream for stream in (upstream, writer) if stream is not None)
+            for stream in streams:
+                stream.close()
+            flushed = False
+            try:
+                # A peer that stops reading must not keep a lease alive forever.
+                async with asyncio.timeout(_STREAM_CLOSE_TIMEOUT):
+                    await asyncio.gather(
+                        *(stream.wait_closed() for stream in streams), return_exceptions=True
+                    )
+                flushed = True
+            except TimeoutError:
+                pass
+            finally:
+                if not flushed:
+                    for stream in streams:
+                        # Empty closing transports already have close callbacks
+                        # scheduled; abort only those still waiting to flush.
+                        if stream.transport.get_write_buffer_size():
+                            stream.transport.abort()
 
     async def _pump(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         while True:
@@ -254,15 +266,19 @@ class UnixSocketEgressBroker:
 
     async def aclose(self) -> None:
         """Stop accepting, cancel every tunnel, and remove only our own socket."""
-        if self._server is not None:
-            self._server.close()
-            await self._server.wait_closed()
-            self._server = None
-        tasks = tuple(self._tasks)
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        self._unlink_owned_socket()
+        try:
+            if self._server is not None:
+                self._server.close()
+                server, self._server = self._server, None
+                await server.wait_closed()
+        finally:
+            tasks = tuple(self._tasks)
+            for task in tasks:
+                task.cancel()
+            try:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            finally:
+                self._unlink_owned_socket()
 
     async def __aenter__(self) -> UnixSocketEgressBroker:
         await self.start()

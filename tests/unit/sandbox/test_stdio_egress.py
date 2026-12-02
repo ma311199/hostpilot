@@ -340,3 +340,100 @@ def test_mixed_dns_answer_never_opens_a_connection(tmp_path, monkeypatch):
             assert b" 403 " in response
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("interrupt_shutdown", [False, True])
+def test_shutdown_aborts_backpressured_tunnel_and_unlinks_socket(
+    tmp_path, monkeypatch, interrupt_shutdown
+):
+    async def scenario():
+        accepted = asyncio.Event()
+        close_started = asyncio.Event()
+        release_peer = asyncio.Event()
+        peer_finished = asyncio.Event()
+        streams = []
+        upstream = None
+
+        async def nonreading_peer(reader, writer):
+            streams.append(writer)
+            writer.transport.pause_reading()
+            accepted.set()
+            try:
+                await release_peer.wait()
+            finally:
+                if not writer.is_closing():
+                    writer.transport.abort()
+                peer_finished.set()
+
+        server = await asyncio.start_server(nonreading_peer, "127.0.0.1", 0)
+        local_port = server.sockets[0].getsockname()[1]
+        real_connect = asyncio.open_connection
+
+        class CheckedWriter:
+            def __init__(self, writer):
+                self.writer = writer
+
+            def get_extra_info(self, name):
+                assert name == "peername"
+                return (PUBLIC[0], 443)
+
+            def close(self):
+                self.writer.close()
+                close_started.set()
+
+            def __getattr__(self, name):
+                return getattr(self.writer, name)
+
+        async def connect(host, port, **kwargs):
+            nonlocal upstream
+            assert (host, port) == (PUBLIC[0], 443)
+            assert kwargs == {"family": socket.AF_INET, "flags": socket.AI_NUMERICHOST}
+            reader, writer = await real_connect("127.0.0.1", local_port)
+            writer.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+            streams.append(writer)
+            upstream = writer
+            return reader, CheckedWriter(writer)
+
+        monkeypatch.setattr(asyncio, "open_connection", connect)
+        broker = UnixSocketEgressBroker(tmp_path / "egress.sock")
+        await broker.start()
+        try:
+            reader, writer = await asyncio.open_unix_connection(str(broker.socket_path))
+            streams.append(writer)
+            writer.write(f"CONNECT {PUBLIC[0]}:443 HTTP/1.1\r\n\r\n".encode())
+            await writer.drain()
+            assert b" 200 " in await reader.readuntil(b"\r\n\r\n")
+            await accepted.wait()
+            assert upstream is not None
+            writer.write(b"x" * (16 * 1024 * 1024))
+
+            async def wait_for_backpressure():
+                while True:
+                    if upstream.transport.get_write_buffer_size() > 65536:
+                        await asyncio.sleep(0.1)
+                        if upstream.transport.get_write_buffer_size() > 65536:
+                            return
+                    await asyncio.sleep(0)
+
+            await asyncio.wait_for(wait_for_backpressure(), 2)
+            closing = asyncio.create_task(broker.aclose())
+            if interrupt_shutdown:
+                await asyncio.wait_for(close_started.wait(), 1)
+                closing.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(closing, 1)
+            else:
+                await asyncio.wait_for(closing, 1)
+            assert not broker.socket_path.exists()
+            assert upstream.transport.get_write_buffer_size() == 0
+        finally:
+            for stream in streams:
+                if not stream.is_closing() or stream.transport.get_write_buffer_size():
+                    stream.transport.abort()
+            release_peer.set()
+            await asyncio.wait_for(broker.aclose(), 1)
+            server.close()
+            await server.wait_closed()
+            await asyncio.wait_for(peer_finished.wait(), 1)
+
+    asyncio.run(scenario())
