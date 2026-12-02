@@ -254,7 +254,10 @@ class StdioMcpClientLease:
 
     async def aclose(self) -> None:
         """Kill the whole boundary, reap the launcher, and discard private files."""
-        if self._close_task is None:
+        if self._close_task is None or (
+            self._close_task.done()
+            and (self._close_task.cancelled() or self._close_task.exception() is not None)
+        ):
             self._close_task = asyncio.create_task(self._close())
         await finish_cleanup(self._close_task)
 
@@ -448,13 +451,23 @@ class StdioProcessFactory:
         secrets: Mapping[str, str] | None = None,
     ) -> StdioMcpClientLease:
         """Track startup until initialization or complete cancellation cleanup."""
-        owner = asyncio.current_task()
-        assert owner is not None
-        self._starts.add(owner)
+        operation = asyncio.create_task(self._start(profile, resources, secrets=secrets))
+        self._starts.add(operation)
         try:
-            return await self._start(profile, resources, secrets=secrets)
+            return await asyncio.shield(operation)
+        except BaseException:
+            if not operation.done():
+                operation.cancel()
+
+            async def cleanup() -> None:
+                outcome = (await asyncio.gather(operation, return_exceptions=True))[0]
+                if not isinstance(outcome, BaseException):
+                    await outcome.aclose()
+
+            await finish_cleanup(cleanup())
+            raise
         finally:
-            self._starts.discard(owner)
+            self._starts.discard(operation)
 
     async def _start(
         self,
@@ -507,13 +520,20 @@ class StdioProcessFactory:
                 )
                 process = await asyncio.shield(spawn)
                 lease = StdioMcpClientLease(profile, limits, process, boundary, temporary)
+                # Retain ownership even if startup cleanup later fails.
+                self._leases.add(lease)
                 await asyncio.shield(lease._ready)
                 if not lease.healthy or process.returncode is not None or self._closed:
                     raise StdioSandboxUnavailable("Isolated MCP process exited during startup")
                 self._leases = {
                     item
                     for item in self._leases
-                    if item._close_task is None or not item._close_task.done()
+                    if (
+                        item._close_task is None
+                        or not item._close_task.done()
+                        or item._close_task.cancelled()
+                        or item._close_task.exception() is not None
+                    )
                 }
                 self._leases.add(lease)
                 return lease

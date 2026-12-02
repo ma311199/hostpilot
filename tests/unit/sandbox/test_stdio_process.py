@@ -191,3 +191,91 @@ def test_browser_requires_verified_runtime_and_secret_allowlist(tmp_path):
             broker_socket=tmp_path / "s",
             secrets={"OTHER_TOKEN": "secret"},
         )
+
+
+def test_factory_shutdown_waits_only_for_dedicated_startup_cleanup(tmp_path):
+    async def scenario():
+        entered, reaped, caught, continue_app = (asyncio.Event() for _ in range(4))
+
+        class StartingFactory(StdioProcessFactory):
+            async def _start(self, profile, limits, *, secrets=None):
+                entered.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    reaped.set()
+
+        factory = StartingFactory(artifact_root=tmp_path)
+        profile = SAMPLE_STDIO_PROFILES["web-screenshot-search"]
+
+        async def application():
+            try:
+                await factory.start(profile, None)
+            except asyncio.CancelledError:
+                caught.set()
+                await continue_app.wait()
+
+        owner = asyncio.create_task(application())
+        await entered.wait()
+        close = asyncio.create_task(factory.aclose())
+        try:
+            await asyncio.wait_for(reaped.wait(), 1)
+            await asyncio.wait_for(caught.wait(), 1)
+            await asyncio.wait_for(asyncio.shield(close), 0.2)
+            assert not owner.done()
+        finally:
+            continue_app.set()
+            await asyncio.gather(owner, close, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_failed_process_boundary_close_can_be_retried_without_losing_ownership(tmp_path):
+    import sys
+    import tempfile
+
+    from hostpilot.sandbox.stdio_process import StdioMcpClientLease
+
+    async def scenario():
+        class Boundary:
+            fail = True
+            closed = False
+
+            def wrap_command(self, command):
+                return command
+
+            async def aclose(self):
+                if self.fail:
+                    raise RuntimeError("boundary still alive")
+                self.closed = True
+
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-I",
+            "-c",
+            "import time; time.sleep(60)",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+        boundary = Boundary()
+        lease = StdioMcpClientLease(
+            SAMPLE_STDIO_PROFILES["web-screenshot-search"],
+            resources(),
+            process,
+            boundary,
+            tempfile.TemporaryDirectory(dir=tmp_path),
+        )
+        try:
+            with pytest.raises(RuntimeError, match="boundary still alive"):
+                await lease.aclose()
+            assert not boundary.closed
+            boundary.fail = False
+            await lease.aclose()
+            assert boundary.closed and process.returncode is not None
+        finally:
+            boundary.fail = False
+            await process.wait()
+
+    asyncio.run(scenario())

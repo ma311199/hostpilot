@@ -158,7 +158,10 @@ class _ProfileState:
     profile: StdioSandboxProfile
     idle: list[StdioMcpClientLease] = field(default_factory=list)
     active: dict[StdioMcpClientLease, asyncio.Task[object]] = field(default_factory=dict)
-    starting: set[asyncio.Task[object]] = field(default_factory=set)
+    starting: dict[asyncio.Task[StdioMcpClientLease], asyncio.Task[object]] = field(
+        default_factory=dict
+    )
+    quarantined: set[StdioMcpClientLease] = field(default_factory=set)
     draining: bool = False
 
 
@@ -191,9 +194,31 @@ class StdioProfilePool:
     def _unavailable(self, state: _ProfileState) -> bool:
         return self._closed or state.draining
 
+    async def _start_operation(
+        self, state: _ProfileState, limits: StdioProfileResources
+    ) -> StdioMcpClientLease:
+        async with asyncio.timeout(limits.startup_timeout):
+            return await self._factory.start(state.profile, limits)
+
+    async def _reap(self, state: _ProfileState, lease: StdioMcpClientLease) -> None:
+        """Keep uncertain boundaries as occupied capacity until cleanup succeeds."""
+        try:
+            await lease.aclose()
+        except BaseException:
+            async with self._condition:
+                state.active.pop(lease, None)
+                state.quarantined.add(lease)
+                self._condition.notify_all()
+            raise
+        else:
+            async with self._condition:
+                state.active.pop(lease, None)
+                state.quarantined.discard(lease)
+                self._condition.notify_all()
+
     @asynccontextmanager
     async def acquire(self, profile_id: str, generation: int) -> AsyncIterator[StdioMcpClientLease]:
-        """Bound admission and startup; dirty or generation-stale sessions never return."""
+        """Bound admission and startup; failed teardown never frees process capacity."""
         owner = asyncio.current_task()
         assert owner is not None
         state = self._states.get((profile_id, generation))
@@ -203,41 +228,46 @@ class StdioProfilePool:
         if limits is None:
             raise RuntimeError("STDIO profile has no measured resource settings")
         lease = None
-        reserved = False
+        operation = None
         try:
             async with asyncio.timeout(limits.acquisition_timeout):
-                async with self._condition:
-                    while True:
+                while True:
+                    dirty = False
+                    async with self._condition:
                         if self._unavailable(state):
                             raise RuntimeError("STDIO profile generation is draining")
                         admitted = len(state.active) + len(state.starting)
-                        if admitted < limits.concurrency:
-                            if state.idle:
-                                lease = state.idle.pop()
-                                state.active[lease] = owner
-                                if not lease.healthy:
-                                    await finish_cleanup(lease.aclose())
-                                    state.active.pop(lease, None)
-                                    lease = None
-                                    self._condition.notify_all()
-                                    continue
-                                break
-                            if admitted < limits.pool_size:
-                                state.starting.add(owner)
-                                reserved = True
-                                break
-                        await self._condition.wait()
-            if lease is None:
-                async with asyncio.timeout(limits.startup_timeout):
-                    lease = await self._factory.start(state.profile, limits)
-                async with self._condition:
-                    state.starting.discard(owner)
-                    reserved = False
-                    if self._unavailable(state):
-                        await finish_cleanup(lease.aclose())
+                        occupied = admitted + len(state.idle) + len(state.quarantined)
+                        if state.quarantined:
+                            lease = next(iter(state.quarantined))
+                            state.quarantined.remove(lease)
+                            state.active[lease] = owner
+                            dirty = True
+                        elif admitted < limits.concurrency and state.idle:
+                            lease = state.idle.pop()
+                            state.active[lease] = owner
+                            dirty = not lease.healthy
+                        elif admitted < limits.concurrency and occupied < limits.pool_size:
+                            operation = asyncio.create_task(self._start_operation(state, limits))
+                            state.starting[operation] = owner
+                            break
+                        else:
+                            await self._condition.wait()
+                            continue
+                    if dirty:
+                        await finish_cleanup(self._reap(state, lease))
                         lease = None
-                        raise RuntimeError("STDIO generation changed during startup")
+                        continue
+                    break
+            if operation is not None:
+                lease = await asyncio.shield(operation)
+                async with self._condition:
+                    state.starting.pop(operation, None)
+                    operation = None
                     state.active[lease] = owner
+                    if self._unavailable(state):
+                        raise RuntimeError("STDIO generation changed during startup")
+            assert lease is not None
             if not lease.healthy:
                 raise RuntimeError("STDIO process is unhealthy")
             try:
@@ -248,9 +278,20 @@ class StdioProfilePool:
         finally:
 
             async def release() -> None:
-                if reserved:
+                nonlocal lease
+                if operation is not None:
+                    # Wait only for the owned startup operation, never the caller
+                    # task, which may catch cancellation and keep doing other work.
+                    if not operation.done():
+                        operation.cancel()
+                    outcome = (await asyncio.gather(operation, return_exceptions=True))[0]
+                    if lease is None and not isinstance(outcome, BaseException):
+                        lease = outcome
+                        lease.healthy = False
                     async with self._condition:
-                        state.starting.discard(owner)
+                        state.starting.pop(operation, None)
+                        if lease is not None:
+                            state.active[lease] = owner
                         self._condition.notify_all()
                 if lease is not None:
                     async with self._condition:
@@ -259,14 +300,7 @@ class StdioProfilePool:
                             state.idle.append(lease)
                             self._condition.notify_all()
                             return
-                    # Reap before freeing a dirty process slot. Check reuse under
-                    # the condition so reconfiguration cannot race an idle return.
-                    try:
-                        await lease.aclose()
-                    finally:
-                        async with self._condition:
-                            state.active.pop(lease, None)
-                            self._condition.notify_all()
+                    await self._reap(state, lease)
 
             await finish_cleanup(release())
 
@@ -278,6 +312,8 @@ class StdioProfilePool:
             raise ValueError("Generation must increase on an open pool")
         new = self._new_states(profiles, generation)
         async with self._condition:
+            if self._closed or generation <= self._generation:
+                raise ValueError("Generation must increase on an open pool")
             old = [state for state in self._states.values() if not state.draining]
             for state in old:
                 state.draining = True
@@ -301,8 +337,14 @@ class StdioProfilePool:
         return task
 
     async def _drain(self, state: _ProfileState) -> None:
-        idle, state.idle = state.idle, []
-        await asyncio.gather(*(lease.aclose() for lease in idle))
+        async with self._condition:
+            state.quarantined.update(state.idle)
+            state.idle.clear()
+            idle = tuple(state.quarantined)
+        outcomes = await asyncio.gather(
+            *(self._reap(state, lease) for lease in idle), return_exceptions=True
+        )
+        errors = [outcome for outcome in outcomes if isinstance(outcome, BaseException)]
         limits = state.profile.resources
         if limits is not None:
             try:
@@ -312,16 +354,30 @@ class StdioProfilePool:
                             lambda: not state.active and not state.starting
                         )
             except TimeoutError:
-                owners = set(state.active.values()) | state.starting
-                for owner in owners:
+                starts = tuple(state.starting)
+                for operation in starts:
+                    operation.cancel()
+                for owner in set(state.active.values()):
                     owner.cancel()
-                # A caller can suppress cancellation; close the owned process anyway.
-                await asyncio.gather(*(lease.aclose() for lease in tuple(state.active)))
-                # Factory cancellation includes its own bounded, shielded reaping.
-                # Await it before shutdown claims that no process is starting.
-                if state.starting:
-                    await asyncio.gather(*tuple(state.starting), return_exceptions=True)
+                # Dedicated startup operations end after factory cleanup, without
+                # waiting for application code that may suppress cancellation.
+                results = await asyncio.gather(*starts, return_exceptions=True)
+                startup_leases = [
+                    result for result in results if not isinstance(result, BaseException)
+                ]
+                remaining = set(state.active) | set(startup_leases)
+                outcomes = await asyncio.gather(
+                    *(self._reap(state, lease) for lease in remaining), return_exceptions=True
+                )
+                errors.extend(outcome for outcome in outcomes if isinstance(outcome, BaseException))
+                async with self._condition:
+                    for operation in starts:
+                        state.starting.pop(operation, None)
+        if errors:
+            raise errors[0]
         async with self._condition:
+            if state.quarantined:
+                raise RuntimeError("STDIO profile still has unreaped boundaries")
             self._states = {key: value for key, value in self._states.items() if value is not state}
             self._condition.notify_all()
 
