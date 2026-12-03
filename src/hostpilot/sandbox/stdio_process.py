@@ -25,6 +25,7 @@ from hostpilot.sandbox.stdio_profiles import (
     StdioArtifact,
     StdioProfileResources,
     StdioSandboxProfile,
+    StdioStartupCleanupError,
     finish_cleanup,
 )
 
@@ -461,10 +462,19 @@ class StdioProcessFactory:
 
             async def cleanup() -> None:
                 outcome = (await asyncio.gather(operation, return_exceptions=True))[0]
+                if isinstance(outcome, StdioStartupCleanupError):
+                    raise outcome
                 if not isinstance(outcome, BaseException):
                     await outcome.aclose()
 
-            await finish_cleanup(cleanup())
+            try:
+                await finish_cleanup(cleanup())
+            except StdioStartupCleanupError:
+                raise
+            except asyncio.CancelledError:
+                raise
+            except BaseException as exc:
+                raise StdioStartupCleanupError("STDIO startup left an unreaped boundary") from exc
             raise
         finally:
             self._starts.discard(operation)
@@ -565,7 +575,12 @@ class StdioProcessFactory:
                     if temporary is not None:
                         temporary.cleanup()
 
-            await finish_cleanup(cleanup())
+            try:
+                await finish_cleanup(cleanup())
+            except asyncio.CancelledError:
+                raise
+            except BaseException as exc:
+                raise StdioStartupCleanupError("STDIO startup left an unreaped boundary") from exc
             raise
 
     async def aclose(self) -> None:

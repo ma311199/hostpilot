@@ -1634,3 +1634,114 @@ def test_incomplete_or_inconsistent_code_mapping_cannot_register_profile_tools(m
             await provider.aclose()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "discovery", ["filtered_unknown", "duplicate_assigned", "missing_assigned"]
+)
+def test_profile_lease_filter_and_provider_discovery_compose(discovery):
+    from hostpilot.sandbox.stdio_process import StdioMcpClientLease
+
+    raw_tools = {
+        "filtered_unknown": ("search_web", "capture_screenshot", "execute_shell"),
+        "duplicate_assigned": ("search_web", "search_web", "capture_screenshot"),
+        "missing_assigned": ("search_web", "execute_shell"),
+    }[discovery]
+
+    class WrappedLease(StdioMcpClientLease):
+        # Replace only the external protocol/process and cleanup. Production
+        # list_tools/call_tool retain their profile filtering and dispatch guards.
+        def __init__(self, profile, limits, pid):
+            self._profile = profile
+            self._limits = limits
+            self._session = ProfileProcess(profile.profile_id, pid, raw_tools)
+            self._process = SimpleNamespace(returncode=None)
+            self.profile_id = profile.profile_id
+            self.pid = pid
+            self.healthy = True
+
+        async def aclose(self):
+            self.healthy = False
+            await self._session.aclose()
+
+    class WrappedFactory:
+        def __init__(self):
+            self.leases = []
+
+        async def start(self, profile, resources):
+            lease = WrappedLease(profile, resources, len(self.leases) + 301)
+            self.leases.append(lease)
+            return lease
+
+    async def scenario():
+        factory = WrappedFactory()
+        pool = _profile_pool(factory)
+        provider = MCPToolProvider(
+            FastMCP("local"),
+            (),
+            remote_servers=(_sample_config(),),
+            stdio_profile_pool=pool,
+            stdio_profile_generation=7,
+        )
+        try:
+            tools = await provider.start()
+            if discovery == "filtered_unknown":
+                assert [tool.name for tool in tools] == [
+                    "web-screenshot_search_web",
+                    "web-screenshot_capture_screenshot",
+                ]
+                assert provider.connections()[1].state is ToolConnectionState.CONNECTED
+                assert (
+                    await provider.call_tool(
+                        "web-screenshot_search_web",
+                        {},
+                        budget=_budget(),
+                        confirmation_provider=ApproveProfileCall(),
+                    )
+                    == "301"
+                )
+                with pytest.raises(ToolDeniedError):
+                    await provider.call_tool("web-screenshot_execute_shell", {}, budget=_budget())
+                with pytest.raises(PermissionError):
+                    await factory.leases[0].call_tool("capture_screenshot", {})
+
+                from dataclasses import replace
+
+                capture = factory.leases[1]
+                capture._session.release = asyncio.Event()
+                owner = asyncio.create_task(
+                    provider.call_tool(
+                        "web-screenshot_capture_screenshot",
+                        {},
+                        budget=_budget(),
+                        confirmation_provider=ApproveProfileCall(),
+                    )
+                )
+                try:
+                    await capture._session.started.wait()
+                    configured = {lease.profile_id: lease._profile for lease in factory.leases}
+                    search = configured["web-screenshot-search"]
+                    configured[search.profile_id] = replace(
+                        search, resources=replace(search.resources, memory_bytes=200000000)
+                    )
+                    await pool.reconfigure(configured, generation=8)
+                    provider.stdio_profile_generation = 8
+                    await asyncio.sleep(0.2)
+                    assert not owner.done(), "search transition interrupted an active capture call"
+                    capture._session.release.set()
+                    assert await owner == "302"
+                    assert capture.healthy
+                    async with pool.acquire("web-screenshot-capture", 8) as again:
+                        assert again is capture
+                finally:
+                    capture._session.release.set()
+                    await asyncio.gather(owner, return_exceptions=True)
+            else:
+                assert tools == []
+                assert provider.connections()[1].state is ToolConnectionState.FAILED
+                assert provider.registry.descriptors() == ()
+                assert provider.routing_table.routes == {}
+        finally:
+            await provider.aclose()
+
+    asyncio.run(scenario())

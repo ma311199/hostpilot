@@ -279,3 +279,113 @@ def test_failed_process_boundary_close_can_be_retried_without_losing_ownership(t
             await process.wait()
 
     asyncio.run(scenario())
+
+
+def test_failed_startup_cleanup_blocks_pool_admission_and_reports_unreaped_state(
+    tmp_path, monkeypatch
+):
+    import socket
+    from types import SimpleNamespace
+
+    from hostpilot.sandbox.stdio_profiles import StdioProfilePool
+
+    async def scenario():
+        profile, artifacts = profile_fixture(tmp_path)
+        launches, leases = [], []
+        socket_path = tmp_path / "egress.sock"
+
+        class Egress:
+            async def start(self):
+                pass
+
+            async def aclose(self):
+                pass
+
+        class PreparedController(Controller):
+            async def prepare(self, limits):
+                return SimpleNamespace(wrap_command=lambda command: command)
+
+        class FailedLease:
+            def __init__(self, profile, limits, process, boundary, temporary):
+                self.healthy = False
+                self.temporary = temporary
+                self._ready = asyncio.get_running_loop().create_future()
+                self._ready.set_exception(RuntimeError("initialization failed"))
+                leases.append(self)
+
+            async def aclose(self):
+                raise RuntimeError("boundary still alive")
+
+        async def spawn(*args, **kwargs):
+            launches.append(args)
+            return SimpleNamespace(returncode=None)
+
+        egress = Egress()
+        egress.socket_path = socket_path
+        factory = StdioProcessFactory(
+            artifact_root=artifacts, controller=PreparedController(), egress=egress
+        )
+        pool = StdioProfilePool(factory, {profile.profile_id: profile}, generation=1)
+        monkeypatch.setattr("hostpilot.sandbox.stdio_process.StdioMcpClientLease", FailedLease)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(socket_path))
+            try:
+                for _ in range(2):
+                    with pytest.raises(RuntimeError):
+                        async with pool.acquire(profile.profile_id, 1):
+                            pytest.fail("failed startup cannot yield a lease")
+                assert len(launches) == 1, "unreaped startup must prevent another process"
+                await pool.reconfigure(
+                    {profile.profile_id: replace(profile, secret_names=frozenset())}, generation=2
+                )
+                with pytest.raises(RuntimeError):
+                    async with pool.acquire(profile.profile_id, 2):
+                        pass
+                assert len(launches) == 1, "generation changes cannot bypass failed cleanup"
+                with pytest.raises(RuntimeError, match="unreaped"):
+                    await pool.aclose()
+                with pytest.raises(RuntimeError, match="boundary still alive"):
+                    await factory.aclose()
+            finally:
+                for lease in leases:
+                    lease.temporary.cleanup()
+
+    asyncio.run(scenario())
+
+
+def test_startup_timeout_cleanup_failure_latches_profile_unavailable(tmp_path):
+    from hostpilot.sandbox.stdio_profiles import StdioProfilePool, StdioStartupCleanupError
+
+    async def scenario():
+        profile, artifacts = profile_fixture(tmp_path)
+        profile = replace(profile, resources=resources(startup_timeout=0.02))
+        entered = asyncio.Event()
+
+        class CleanupFailureFactory(StdioProcessFactory):
+            starts = 0
+
+            async def _start(self, profile, limits, *, secrets=None):
+                self.starts += 1
+                entered.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError as exc:
+                    raise StdioStartupCleanupError("startup boundary could not be reaped") from exc
+
+        factory = CleanupFailureFactory(artifact_root=artifacts)
+        pool = StdioProfilePool(factory, {profile.profile_id: profile}, generation=1)
+        try:
+            with pytest.raises(StdioStartupCleanupError, match="could not be reaped"):
+                async with pool.acquire(profile.profile_id, 1):
+                    pytest.fail("an unclean startup must not yield a lease")
+            assert entered.is_set()
+            with pytest.raises(RuntimeError, match="unavailable"):
+                async with pool.acquire(profile.profile_id, 1):
+                    pytest.fail("a profile with an unreaped startup must stay unavailable")
+            assert factory.starts == 1, "an unreaped startup must not be retried"
+        finally:
+            with pytest.raises(StdioStartupCleanupError, match="unreaped"):
+                await pool.aclose()
+
+    asyncio.run(scenario())

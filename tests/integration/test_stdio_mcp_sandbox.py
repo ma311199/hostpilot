@@ -18,6 +18,98 @@ import pytest
 
 from hostpilot.sandbox.stdio_egress import VERIFIED_NODE_VERSION, UnixSocketEgressBroker
 
+
+@pytest.mark.parametrize("attach_unmeasured_pool", [False, True])
+def test_registered_sample_ids_remain_unavailable_without_any_child_launch(
+    tmp_path, monkeypatch, attach_unmeasured_pool
+):
+    """Exercise reserved tool IDs through the provider, never the sample package."""
+    from fastmcp import FastMCP
+
+    from hostpilot.budget import RequestBudget
+    from hostpilot.config import RemoteMCPServerSettings
+    from hostpilot.contracts import BudgetContext, BudgetLimits, ToolConnectionState
+    from hostpilot.sandbox.stdio_process import StdioProcessFactory
+    from hostpilot.sandbox.stdio_profiles import SAMPLE_STDIO_PROFILES, StdioProfilePool
+    from hostpilot.tools.executor import ToolDeniedError
+    from hostpilot.tools.mcp import MCPToolProvider
+    from hostpilot.tools.routing import SAMPLE_STDIO_TOOL_PROFILES
+
+    expected = {
+        "web-screenshot_search_web": "web-screenshot-search",
+        "web-screenshot_capture_screenshot": "web-screenshot-capture",
+    }
+    assert dict(SAMPLE_STDIO_TOOL_PROFILES) == expected
+    for profile in SAMPLE_STDIO_PROFILES.values():
+        assert profile.resources is None
+        assert profile.verification is None
+        assert profile.runtime is None
+
+    child_attempts = []
+
+    def forbidden_child(*args, **kwargs):
+        child_attempts.append(args)
+        pytest.fail("An unavailable sample must not attempt any child process launch")
+
+    def forbidden_transport(*args, **kwargs):
+        pytest.fail("Reserved sample must never fall back to generic STDIO")
+
+    # Fail before creation, even if a future regression swallows ordinary errors.
+    monkeypatch.setattr(subprocess, "Popen", forbidden_child)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden_child)
+    monkeypatch.setattr(asyncio, "create_subprocess_shell", forbidden_child)
+    monkeypatch.setattr("hostpilot.tools.mcp._remote_transport", forbidden_transport)
+
+    async def scenario():
+        factory = StdioProcessFactory(artifact_root=tmp_path / "unprovisioned")
+        pool = (
+            StdioProfilePool(factory, SAMPLE_STDIO_PROFILES, generation=1)
+            if attach_unmeasured_pool
+            else None
+        )
+        provider = MCPToolProvider(
+            FastMCP("unavailable-sample-fixture"),
+            (),
+            remote_servers=(
+                RemoteMCPServerSettings(
+                    name="web-screenshot",
+                    transport="stdio",
+                    command="npx",
+                    args=("-y", "@jiyae/web-screenshot-mcp"),
+                ),
+            ),
+            stdio_profile_pool=pool,
+            stdio_profile_generation=1,
+        )
+        try:
+            if pool is not None:
+                for profile_id in expected.values():
+                    with pytest.raises(RuntimeError, match="no measured resource settings"):
+                        async with pool.acquire(profile_id, 1):
+                            pytest.fail("An unmeasured profile must not yield a lease")
+            assert await provider.start() == []
+            assert provider.registry.descriptors() == ()
+            status = next(c for c in provider.connections() if c.connection_id == "web-screenshot")
+            assert status.state is ToolConnectionState.FAILED
+            assert status.discovered_tool_count == 0
+            for tool_id in expected:
+                budget = RequestBudget.start(
+                    BudgetContext(
+                        limits=BudgetLimits(
+                            total_tokens=100, tool_calls=1, retrieval_calls=1, timeout_seconds=5
+                        )
+                    )
+                )
+                with pytest.raises(ToolDeniedError):
+                    await provider.call_tool(tool_id, {}, budget=budget)
+        finally:
+            await provider.aclose()
+            await factory.aclose()
+        assert child_attempts == []
+
+    asyncio.run(scenario())
+
+
 # Self-contained helper mounted read-only into the disposable namespace.
 _CLIENT = r'''
 import json, os, socket, ssl, subprocess, sys, threading

@@ -147,6 +147,10 @@ SAMPLE_STDIO_PROFILES: Mapping[str, StdioSandboxProfile] = MappingProxyType(
 )
 
 
+class StdioStartupCleanupError(RuntimeError):
+    """Startup failed to reap its boundary; the profile must remain unavailable."""
+
+
 class _ProcessFactory(Protocol):
     async def start(
         self, profile: StdioSandboxProfile, resources: StdioProfileResources | None
@@ -163,6 +167,7 @@ class _ProfileState:
     )
     quarantined: set[StdioMcpClientLease] = field(default_factory=set)
     draining: bool = False
+    startup_failure: StdioStartupCleanupError | None = None
 
 
 class StdioProfilePool:
@@ -180,6 +185,7 @@ class StdioProfilePool:
         self._states = self._new_states(profiles, generation)
         self._condition = asyncio.Condition()
         self._closed = False
+        self._startup_failures: dict[str, StdioStartupCleanupError] = {}
         self._drainers: set[asyncio.Task[None]] = set()
         self._close_task: asyncio.Task[None] | None = None
 
@@ -192,13 +198,22 @@ class StdioProfilePool:
         return {(name, generation): _ProfileState(profile) for name, profile in profiles.items()}
 
     def _unavailable(self, state: _ProfileState) -> bool:
-        return self._closed or state.draining
+        return self._closed or state.draining or state.profile.profile_id in self._startup_failures
 
     async def _start_operation(
         self, state: _ProfileState, limits: StdioProfileResources
     ) -> StdioMcpClientLease:
-        async with asyncio.timeout(limits.startup_timeout):
-            return await self._factory.start(state.profile, limits)
+        try:
+            async with asyncio.timeout(limits.startup_timeout):
+                return await self._factory.start(state.profile, limits)
+        except StdioStartupCleanupError as exc:
+            # The factory retains the boundary. Latch its profile across future
+            # generations so publishing new settings cannot admit another tree.
+            async with self._condition:
+                state.startup_failure = exc
+                self._startup_failures[state.profile.profile_id] = exc
+                self._condition.notify_all()
+            raise
 
     async def _reap(self, state: _ProfileState, lease: StdioMcpClientLease) -> None:
         """Keep uncertain boundaries as occupied capacity until cleanup succeeds."""
@@ -222,7 +237,7 @@ class StdioProfilePool:
         owner = asyncio.current_task()
         assert owner is not None
         state = self._states.get((profile_id, generation))
-        if self._closed or state is None or state.draining:
+        if state is None or self._unavailable(state):
             raise RuntimeError("STDIO profile generation is unavailable")
         limits = state.profile.resources
         if limits is None:
@@ -314,9 +329,19 @@ class StdioProfilePool:
         async with self._condition:
             if self._closed or generation <= self._generation:
                 raise ValueError("Generation must increase on an open pool")
-            old = [state for state in self._states.values() if not state.draining]
-            for state in old:
-                state.draining = True
+            old = []
+            for key, candidate in new.items():
+                current = self._states.get((key[0], self._generation))
+                if current is not None and current.profile == candidate.profile:
+                    new[key] = current
+            retained = set(new.values())
+            for state in set(self._states.values()):
+                if not state.draining and state not in retained:
+                    state.draining = True
+                    old.append(state)
+            # Old generation keys must stop admitting requests even for reused
+            # states, while existing owners keep their original state object.
+            self._states = {key: state for key, state in self._states.items() if state.draining}
             self._states.update(new)
             self._generation = generation
             self._condition.notify_all()
@@ -373,6 +398,8 @@ class StdioProfilePool:
                 async with self._condition:
                     for operation in starts:
                         state.starting.pop(operation, None)
+        if state.startup_failure is not None:
+            raise StdioStartupCleanupError("STDIO profile still has unreaped startup boundaries")
         if errors:
             raise errors[0]
         async with self._condition:

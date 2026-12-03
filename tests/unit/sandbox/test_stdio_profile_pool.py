@@ -121,7 +121,9 @@ def test_generation_rollover_drains_active_old_leases_and_rejects_stale_requests
         factory = Factory()
         pool = StdioProfilePool(factory, profiles(), generation=1)
         async with pool.acquire("a", 1) as old:
-            await pool.reconfigure(profiles(), generation=2)
+            changed = profiles()
+            changed["a"] = replace(changed["a"], resources=resources(memory_bytes=200000000))
+            await pool.reconfigure(changed, generation=2)
             assert not old.closed
             with pytest.raises(RuntimeError):
                 async with pool.acquire("a", 1):
@@ -147,7 +149,9 @@ def test_shutdown_and_drain_deadline_cancel_hung_lease_owners():
 
         owner = asyncio.create_task(hold())
         await started.wait()
-        await pool.reconfigure(profiles(), generation=2)
+        changed = profiles()
+        changed["a"] = replace(changed["a"], resources=resources(memory_bytes=200000000))
+        await pool.reconfigure(changed, generation=2)
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(owner, 1)
         assert factory.leases[0].closed
@@ -340,6 +344,52 @@ def test_queued_reconfiguration_rechecks_current_state_before_publication(transi
                     async with pool.acquire("a", 2):
                         pass
         finally:
+            await pool.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_reconfiguration_preserves_active_and_idle_unchanged_profile():
+    async def scenario():
+        configured = profiles()
+        factory = Factory()
+        pool = StdioProfilePool(factory, configured, generation=1)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def capture():
+            async with pool.acquire("b", 1) as lease:
+                entered.set()
+                await release.wait()
+                assert lease.healthy and not lease.closed
+                return lease
+
+        owner = asyncio.create_task(capture())
+        try:
+            await entered.wait()
+            async with pool.acquire("a", 1) as search:
+                pass
+            changed = dict(configured)
+            changed["a"] = replace(configured["a"], resources=resources(memory_bytes=200000000))
+            await pool.reconfigure(changed, generation=2)
+            # Cross the changed profile's drain deadline while capture stays active.
+            await asyncio.sleep(0.2)
+            assert search.closed
+            assert not owner.done(), "search transition cancelled unchanged capture"
+            release.set()
+            capture_lease = await owner
+            with pytest.raises(RuntimeError):
+                async with pool.acquire("b", 1):
+                    pass
+            async with pool.acquire("b", 2) as again:
+                assert again is capture_lease
+            # A second search change must also preserve an idle capture process.
+            await pool.reconfigure(configured, generation=3)
+            await asyncio.sleep(0)
+            async with pool.acquire("b", 3) as again:
+                assert again is capture_lease and not again.closed
+        finally:
+            release.set()
+            await asyncio.gather(owner, return_exceptions=True)
             await pool.aclose()
 
     asyncio.run(scenario())
