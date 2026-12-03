@@ -21,6 +21,8 @@
 | [本地配置 RAG MCP 工具验证](test-results/2026-10-31-configured-rag-mcp.md) | 后端凭证注入、query-only 工具 schema、EvidenceSet 校验和模拟服务集成结果 |
 | [本地工具目录页面验证](test-results/2026-10-31-tool-catalog.md) | 注册工具只读 API、页面可用状态、审批要求和凭证保护验证 |
 | [多个远程 MCP Server 接入验证](test-results/2026-11-01-remote-mcp-servers.md) | Streamable HTTP、多 Server 会话、工具命名路由、审批治理和质量检查结果 |
+| [Linux STDIO profile 最终系统证据](test-results/2026-12-01-linux-stdio-mcp-profile-pool.md) | broker、进程池、Provider、Harness 的确定性/无害夹具验证与当前 WSL2 示例 unavailable 边界；未安装或调用真实示例 |
+| [STDIO 示例资源与主机基线](test-results/2026-12-01-stdio-mcp-profile-baseline.md) | 包缓存来源、聚合资源/浏览器前提缺口及两个 profile/resources unset 的依据 |
 | [MCP STDIO 与连接管理验证](test-results/2026-11-07-mcp-stdio.md) | 本地 STDIO 子进程、HTTP 配置、密钥生命周期和连接故障隔离 |
 | [Stage D：模型 Provider 契约与适配器验证](test-results/2026-11-06-stage-d-model-provider.md) | 统一模型请求/响应契约、OpenAI 兼容适配器、超时/取消与接入检查结果 |
 | [Stage D：Tool Facade 与 Memory Controller 首轮验证](test-results/2026-11-06-stage-d-facade-memory-controller.md) | 稳定工具 Facade、作用域记忆召回、审批队列归档和质量检查结果 |

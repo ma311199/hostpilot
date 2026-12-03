@@ -20,6 +20,12 @@ from hostpilot.sandbox.ports import (
     SandboxBackendSet,
     WorkspaceSandboxBackend,
 )
+from hostpilot.sandbox.stdio_process import StdioMcpClientLease, StdioProcessFactory
+from hostpilot.sandbox.stdio_profiles import (
+    StdioProfilePool,
+    StdioProfileResources,
+    StdioSandboxProfile,
+)
 
 _active_mode: ContextVar[SandboxMode | None] = ContextVar("hostpilot_sandbox_mode", default=None)
 
@@ -49,6 +55,11 @@ __all__ = [
     "SandboxBackendSet",
     "SandboxRunResult",
     "WorkspaceSandboxBackend",
+    "StdioMcpClientLease",
+    "StdioProcessFactory",
+    "StdioProfilePool",
+    "StdioProfileResources",
+    "StdioSandboxProfile",
     "current_sandbox_mode",
     "sandbox_mode_scope",
 ]

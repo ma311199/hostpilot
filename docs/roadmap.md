@@ -118,8 +118,8 @@ ToolExecutor 边界另以 0 模型 Token 的静态探针验证：工作区外路
 - **Plan 与 YAML 真实模型冒烟已完成：**Plan 在 12,000 Token、2 次只读工具预算下完成两次 `read_text_file` 调用，总用量 3,380 Token；内置 YAML 代码审查在 6,000 Token、工具/检索预算为 0 时完成，总用量 3,257 Token；三根并行 YAML 模型步骤在当前 20,000 Token 配置下完成，总用量 17,933 Token。临时 Skill、会话均已清理。详见[验证报告](test-results/2026-11-08-live-plan-yaml-budget-smoke.md)。
 - 已补充单次 Plan 请求委派并行 YAML Skill 的共享预算测试：Planner 与并行 YAML 步骤共用同一预算锁，Provider 超额报告后不再启动排队步骤，Plan Verifier/重规划不会继续调用模型。确定性验证见[Plan/YAML 混合预算报告](test-results/2026-11-08-plan-yaml-mixed-budget.md)。已发出的并发非模型操作不能通过事后 Token 用量回滚，需按其既有取消和补偿契约收敛。
 - 为工具能力 profile 建立资源档位，明确 CPU、内存/Swap、PID、挂载/写入容量、临时存储、网络、凭证、并发和超时；具体数值在测量代表性 STDIO Server 的启动与峰值资源后确定，不凭空预设。
-- 基于 Linux Bubblewrap/prlimit 实现隔离的 STDIO Server 进程池；按 profile 隔离进程、路由并行调用，并在隔离不可用时拒绝执行。
-- 为进程池补充集成和端到端验收，覆盖发现、能力授权、profile 分流、并行调用、取消清理、重启/故障恢复与工具目录状态展示。
+- **STDIO profile 基础设施已实现：**Unix broker、Bubblewrap 启动器、隔离进程池、固定工具映射、generation 排空/取消/回收、Harness 受测量范围限制的资源契约已通过确定性测试及无害 Node 夹具验证。通用 STDIO 仍不是沙箱。当前 WSL2 主机缺少聚合 CPU/内存/PID 控制、总临时存储硬限额、隔离示例包和 Linux Edge，公共 TLS 路径不稳定；两个示例 profile/resources 均 unavailable/unset，禁止宿主回退。详见[最终系统证据](test-results/2026-12-01-linux-stdio-mcp-profile-pool.md)。
+- 进程池发现、能力授权、profile 分流、generation 生命周期、取消回收与 Harness 状态已有确定性验证；当前主机另验证两个固定示例工具 ID 被拒绝且零子进程启动。真实示例的搜索/截图、公网/重定向/浏览器子请求、聚合资源峰值和完整端到端验收仍待具备前提的 Linux 主机执行，不能将无害夹具通过记作示例通过。API 文件沙箱 readiness 的既有全量失败、覆盖率插桩依赖问题及 Task 4 低优先级测试保真度事项见最终报告。
 - Linux Agent 完成后，单独规划 Windows Agent；当前不实现 Windows 原生沙箱或启动辅助程序。
 - 远程 MCP 超时后的真实传输行为已在 FastMCP 2.14.7 集成验证并有专用用户提示；尚未覆盖其他 MCP Server 实现。继续对 Agent 循环、模型降级、预算熔断和会话恢复进行集成与端到端验证。
 

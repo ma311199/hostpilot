@@ -38,3 +38,36 @@ def test_host_plugin_replaces_and_closes_mcp_provider() -> None:
     assert first.closed
     assert second.closed
     assert context.services.snapshot() == {}
+
+
+def test_concurrent_replacements_close_each_displaced_provider_once():
+    class BlockingProvider(FakeMCPProvider):
+        def __init__(self):
+            super().__init__()
+            self.entered = asyncio.Event()
+            self.release = asyncio.Event()
+            self.close_calls = 0
+
+        async def aclose(self):
+            self.close_calls += 1
+            self.entered.set()
+            await self.release.wait()
+            await super().aclose()
+
+    async def scenario():
+        first = BlockingProvider()
+        second, third = FakeMCPProvider(), FakeMCPProvider()
+        plugin = MCPProviderHostPlugin(first)
+        replace_second = asyncio.create_task(plugin.replace(second))
+        await first.entered.wait()
+        replace_third = asyncio.create_task(plugin.replace(third))
+        await asyncio.sleep(0)
+        first.release.set()
+        await asyncio.gather(replace_second, replace_third)
+        assert first.close_calls == 1
+        assert second.closed
+        assert plugin.provider is third
+        await plugin.replace(None)
+        assert third.closed
+
+    asyncio.run(scenario())

@@ -1,4 +1,26 @@
+export const stdioProfileIds = ['web-screenshot-search', 'web-screenshot-capture'] as const
+export type StdioProfileId = typeof stdioProfileIds[number]
+export interface StdioProfileResources {
+  cpu_quota_percent: number
+  memory_limit_bytes: number
+  process_limit: number
+  startup_timeout_seconds: number
+  tool_timeout_seconds: number
+  max_concurrent_calls: number
+  pool_size: number
+}
+export type StdioResourceField = keyof StdioProfileResources
+export interface StdioProfileControls {
+  available: boolean
+  reason: string | null
+  bounds: Partial<Record<StdioResourceField, { minimum: number; maximum: number; integer: boolean }>>
+}
+export interface HarnessConfigurationResponse extends HarnessConfiguration {
+  stdio_mcp_profile_controls: Record<StdioProfileId, StdioProfileControls>
+}
+
 export interface HarnessConfiguration {
+  stdio_mcp_profiles: Record<StdioProfileId, StdioProfileResources | null>
   max_context_messages: number
   max_memory_context_chars: number
   max_request_chars: number
@@ -50,14 +72,14 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return (await response.json()) as T
 }
 
-export function getHarnessConfiguration(): Promise<HarnessConfiguration> {
-  return request<HarnessConfiguration>('/harness/configuration')
+export function getHarnessConfiguration(): Promise<HarnessConfigurationResponse> {
+  return request<HarnessConfigurationResponse>('/harness/configuration')
 }
 
 export function saveHarnessConfiguration(
   configuration: HarnessConfiguration,
-): Promise<HarnessConfiguration> {
-  return request<HarnessConfiguration>('/harness/configuration', {
+): Promise<HarnessConfigurationResponse> {
+  return request<HarnessConfigurationResponse>('/harness/configuration', {
     method: 'PUT',
     body: JSON.stringify(configuration),
   })
