@@ -5,6 +5,7 @@ from typing import Any
 
 import pytest
 
+import hostpilot.skills.orchestration as orchestration_module
 from hostpilot.budget import RequestBudget
 from hostpilot.contracts import BudgetContext, BudgetLimits, ContextSnapshot, ModelTokenUsage
 from hostpilot.models import ModelMessage, ModelRequest, ModelResponse, ModelRole
@@ -29,6 +30,7 @@ from hostpilot.skills.orchestration import (
     PlanVerification,
     _plan_fingerprint,
     _task_fingerprint,
+    plan_complexity,
 )
 from hostpilot.skills.runtime import (
     SkillExecutionRequest,
@@ -38,6 +40,203 @@ from hostpilot.skills.runtime import (
 from hostpilot.skills.yaml_registry import SideEffectLevel
 from hostpilot.task_results import PlanRunSnapshot, PlanTaskToolUsage
 from hostpilot.tools.executor import RemoteToolOutcomeUnknownError
+
+
+def plan_read_cache_class():
+    cache_class = getattr(orchestration_module, "PlanReadResultCache", None)
+    assert cache_class is not None, "PlanReadResultCache is not implemented"
+    return cache_class
+
+
+def test_plan_complexity_classifies_chinese_multistage_goal_as_medium() -> None:
+    goal = (
+        "读取工作区 requirements.md 和项目当前实现，分析功能差距，"
+        "规划代码修改和对应验证，最后总结变更。"
+    )
+
+    assert plan_complexity(goal) == ("medium", 4)
+
+
+def test_plan_complexity_keeps_a_single_chinese_action_simple() -> None:
+    assert plan_complexity("总结这份需求") == ("simple", 2)
+
+
+def test_plan_complexity_does_not_count_action_words_used_as_nouns() -> None:
+    assert plan_complexity("解释项目规划、测试和部署流程") == ("simple", 2)
+
+
+def test_plan_complexity_counts_actions_after_chinese_sequence_markers() -> None:
+    assert plan_complexity("对比版本后汇报差异") == ("simple", 2)
+
+
+def test_plan_complexity_keeps_two_coordinated_actions_within_simple_limit() -> None:
+    assert plan_complexity("检查和修复问题") == ("simple", 2)
+
+
+def test_plan_complexity_counts_enumerated_actions_before_bing() -> None:
+    assert plan_complexity("检查、扫描并修复问题") == ("medium", 4)
+
+
+def test_plan_complexity_counts_enumerated_actions_before_ranhou() -> None:
+    assert plan_complexity("检查、扫描然后修复问题") == ("medium", 4)
+
+
+def test_plan_complexity_counts_a_direct_action_enumeration() -> None:
+    assert plan_complexity("读取、分析、修改") == ("medium", 4)
+
+
+def test_plan_complexity_counts_actions_joined_with_yiji() -> None:
+    assert plan_complexity("读取、分析以及总结") == ("medium", 4)
+
+
+def test_plan_complexity_does_not_treat_yiji_noun_list_as_actions() -> None:
+    assert plan_complexity("解释项目规划、测试以及部署流程") == ("simple", 2)
+
+
+def test_plan_complexity_counts_actions_joined_with_ji() -> None:
+    assert plan_complexity("读取、分析及总结") == ("medium", 4)
+
+
+def test_plan_complexity_does_not_treat_ji_noun_list_as_actions() -> None:
+    assert plan_complexity("解释项目规划、测试及部署流程") == ("simple", 2)
+
+
+def test_plan_complexity_counts_actions_joined_with_yu() -> None:
+    assert plan_complexity("读取、分析与总结") == ("medium", 4)
+
+
+def test_plan_complexity_does_not_treat_yu_noun_list_as_actions() -> None:
+    assert plan_complexity("解释项目规划、测试与部署流程") == ("simple", 2)
+
+
+def test_read_cache_reuses_exact_result_and_keeps_distinct_keys_separate() -> None:
+    async def scenario() -> None:
+        cache = plan_read_cache_class()()
+        calls: list[str] = []
+
+        async def load(value: str) -> dict[str, str]:
+            calls.append(value)
+            return {"value": value}
+
+        first = await cache.get_or_load(("read_text_file", '{"path":"a.md"}'), lambda: load("a"))
+        repeated = await cache.get_or_load(
+            ("read_text_file", '{"path":"a.md"}'), lambda: load("duplicate")
+        )
+        different = await cache.get_or_load(
+            ("read_text_file", '{"path":"b.md"}'), lambda: load("b")
+        )
+        await cache.close()
+
+        assert first == ({"value": "a"}, False)
+        assert repeated == ({"value": "a"}, True)
+        assert different == ({"value": "b"}, False)
+        assert calls == ["a", "b"]
+
+    asyncio.run(scenario())
+
+
+def test_read_cache_coalesces_concurrent_exact_reads() -> None:
+    async def scenario() -> None:
+        cache = plan_read_cache_class()()
+        started = asyncio.Event()
+        release = asyncio.Event()
+        calls = 0
+
+        async def load() -> str:
+            nonlocal calls
+            calls += 1
+            started.set()
+            await release.wait()
+            return "shared result"
+
+        first_task = asyncio.create_task(cache.get_or_load(("read", "{}"), load))
+        await started.wait()
+        second_task = asyncio.create_task(cache.get_or_load(("read", "{}"), load))
+        await asyncio.sleep(0)
+        release.set()
+        results = await asyncio.gather(first_task, second_task)
+        await cache.close()
+
+        assert calls == 1
+        assert results == [("shared result", False), ("shared result", True)]
+
+    asyncio.run(scenario())
+
+
+def test_read_cache_does_not_store_failed_results() -> None:
+    async def scenario() -> None:
+        cache = plan_read_cache_class()()
+        calls = 0
+
+        async def fail() -> str:
+            nonlocal calls
+            calls += 1
+            raise ValueError("read failed")
+
+        async def succeed() -> str:
+            nonlocal calls
+            calls += 1
+            return "fresh result"
+
+        with pytest.raises(ValueError, match="read failed"):
+            await cache.get_or_load(("read", "{}"), fail)
+        result = await cache.get_or_load(("read", "{}"), succeed)
+        await cache.close()
+
+        assert result == ("fresh result", False)
+        assert calls == 2
+
+    asyncio.run(scenario())
+
+
+def test_read_cache_disable_prevents_late_read_from_repopulating_cache() -> None:
+    async def scenario() -> None:
+        cache = plan_read_cache_class()()
+        started = asyncio.Event()
+        release = asyncio.Event()
+        calls = 0
+
+        async def load() -> str:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                started.set()
+                await release.wait()
+            return f"result-{calls}"
+
+        pending = asyncio.create_task(cache.get_or_load(("read", "{}"), load))
+        await started.wait()
+        await cache.disable()
+        release.set()
+        first = await pending
+        second = await cache.get_or_load(("read", "{}"), load)
+        await cache.close()
+
+        assert first == ("result-1", False)
+        assert second == ("result-2", False)
+        assert calls == 2
+
+    asyncio.run(scenario())
+
+
+def test_read_cache_close_cancels_pending_loaders() -> None:
+    async def scenario() -> None:
+        cache = plan_read_cache_class()()
+        started = asyncio.Event()
+
+        async def load() -> str:
+            started.set()
+            await asyncio.Event().wait()
+            return "unreachable"
+
+        pending = asyncio.create_task(cache.get_or_load(("read", "{}"), load))
+        await started.wait()
+        await cache.close()
+
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+
+    asyncio.run(scenario())
 
 
 def request(
@@ -1014,6 +1213,49 @@ def test_replan_does_not_repeat_completed_equivalent_task_and_limits_attempts() 
     )
     assert task_executor.calls[0].idempotency_key == reused_state.idempotency_key
     assert len(replanner.calls) == 1
+
+
+def test_orchestrator_reuses_one_read_cache_across_replans_and_new_one_per_run() -> None:
+    class RecordingExecutor:
+        def __init__(self) -> None:
+            self.calls = []
+
+        async def execute_task(self, call):
+            self.calls.append(call)
+            if len(self.calls) == 1:
+                return PlanTaskResult(
+                    False,
+                    error_code="temporary_failure",
+                    idempotency_key=call.idempotency_key,
+                )
+            return PlanTaskResult(
+                True,
+                output={"task": call.task.task_id},
+                idempotency_key=call.idempotency_key,
+            )
+
+    planner = FakePlanner(ExecutionPlan((task("initial"),)))
+    replanner = FakeReplanner(ExecutionPlan((task("replanned"),)))
+    task_executor = RecordingExecutor()
+    executor = OrchestratorPlanExecutor(
+        planner,
+        FakeValidator(),
+        task_executor,
+        FakeVerifier(PlanVerification(True, "verified"), PlanVerification(True, "verified")),
+        replanner,
+        max_replans=1,
+    )
+
+    first = asyncio.run(executor.execute(request(request_id="first-plan")))
+    planner.plans.append(ExecutionPlan((task("next-request"),)))
+    second = asyncio.run(executor.execute(request(request_id="second-plan")))
+
+    assert first.status is SkillExecutionStatus.COMPLETED
+    assert second.status is SkillExecutionStatus.COMPLETED
+    caches = [getattr(call, "read_result_cache", None) for call in task_executor.calls]
+    assert caches[0] is not None
+    assert caches[0] is caches[1]
+    assert caches[2] is not caches[0]
 
 
 def test_same_failed_task_is_not_retried_after_replan() -> None:

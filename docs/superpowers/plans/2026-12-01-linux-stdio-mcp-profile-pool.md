@@ -39,29 +39,29 @@
 
 **Interfaces:**
 - Consumes: current configured `web-screenshot` server and approved sample design.
-- Produces: measured baseline for `search_web` and `capture_screenshot`, supported host controls, exact package/browser provisioning requirements, and initial bounded profile values if the sample can run safely. If required host controls or a Linux browser are unavailable, record the exact blockers and leave both profiles unavailable with resource values unset. This task does not newly enable either tool under the isolated product runtime.
+- Produces: measured baseline for `search_web` and `capture_screenshot`, supported host controls, exact package/browser provisioning requirements, and initial bounded profile values for later tasks. This task does not newly enable either tool under the isolated product runtime.
 
-- [x] **Step 1: Record read-only host capabilities and current package provenance**
+- [ ] **Step 1: Record read-only host capabilities and current package provenance**
 
   Inspect Linux kernel/WSL version, Bubblewrap probe, cgroup v2 availability, `prlimit`, Node/npm versions, Edge executable/runtime, and the currently cached package version. Do not print environment values or invoke an unsandboxed server.
 
-- [x] **Step 2: Build a disposable isolated feasibility probe**
+- [ ] **Step 2: Build a disposable isolated feasibility probe**
 
   In `/tmp/hostpilot-stdio-profile-probe/`, create a throwaway launcher and public-only egress proxy prototype. The launcher must place package installation/startup and Edge inside Bubblewrap, enforce private-address denial, clear the environment, and use only host controls confirmed in Step 1. Do not add this prototype to the product tree.
 
-- [x] **Step 3: Prove the probe's safety boundary before invoking the sample**
+- [ ] **Step 3: Prove the probe's safety boundary before invoking the sample**
 
   From a harmless process inside the temporary sandbox, prove public HTTPS works through the proxy and loopback/private/link-local/multicast/metadata/direct-egress attempts fail. If any test fails or the host cannot enforce it, stop and mark the sample unavailable; do not run either MCP tool.
 
-- [x] **Step 4: Measure each sample tool only in the proven disposable sandbox**
+- [ ] **Step 4: Measure each sample tool only in the proven disposable sandbox**
 
   Use a harmless public test page for screenshot capture and the configured search tool. Capture cold/warm startup, idle/peak RSS and CPU, descendant PIDs, temporary storage, network destinations, sequential/concurrent behavior, timeout, cancellation, and clean shutdown. Do not capture or persist page contents or screenshots. If the host cannot provide enforced public egress plus private-address blocking, record the profile as unavailable and stop before enabling tool execution.
 
-- [x] **Step 5: Record pinned provisioning inputs and measured supported limits**
+- [ ] **Step 5: Record pinned provisioning inputs and measured supported limits**
 
-  Write exact package/browser evidence, package source/cache strategy, host/kernel details, measurement method, supported controls, measured defaults/ranges if available, or explicit unset values and blockers if not. A profile limit is accepted only when the mechanism enforces it on this host.
+  Write the exact package and browser versions, package source/cache strategy, host/kernel details, measurement method, supported controls, initial bounded defaults/ranges, and limitations to the baseline report. A profile limit is accepted only when the mechanism enforces it on this host.
 
-**Expected deliverable:** an evidence-backed baseline that either supplies measured profile ranges and reproducible isolated provisioning inputs, or records why the profiles must remain unavailable. No product tool is enabled by this task.
+**Expected deliverable:** an evidence-backed baseline that unblocks fixed profile ranges and a reproducible, isolated package/browser provisioning path; no product tool is enabled by this task.
 
 ---
 
@@ -79,7 +79,7 @@
 
 - [ ] **Step 1: Write tests for allowed public targets and denied address classes**
 
-  Cover public IPv4/IPv6, loopback, RFC1918/ULA, link-local, multicast, cloud metadata addresses, mixed DNS answers, DNS rebinding, redirects, CONNECT, malformed hostnames, and proxy bypass attempts. Exercise Node 24 environment-proxy fetch through a test-only sandbox-local TCP-to-Unix relay. Assert blocked targets never receive a connection and direct network access fails. Browser-wrapper behavior is tested with the process launcher in Task 3.
+  Cover public IPv4/IPv6, loopback, RFC1918/ULA, link-local, multicast, cloud metadata addresses, mixed DNS answers, DNS rebinding, redirects, CONNECT, malformed hostnames, and proxy bypass attempts. Assert blocked targets never receive a connection.
 
 - [ ] **Step 2: Run the focused tests and confirm they fail**
 
@@ -88,11 +88,11 @@
 
 - [ ] **Step 3: Implement a default-deny egress broker**
 
-  Resolve names in the broker, reject every non-public result, connect only to the checked address, and re-check each new connection. Keep the host broker on a Unix socket; implement a narrow CONNECT client protocol that can be reached only through a test relay inside a network namespace. No host TCP interface is reachable from the sandbox. Pin Node to the version whose environment-proxy support is verified. Leave browser launch/proxy adaptation to Task 3; if no Linux browser is available, capture remains unavailable.
+  Resolve names in the broker, reject every non-public result, connect only to the checked address, and re-check each new connection. Expose only the broker endpoint inside the sandbox; no host TCP interface is reachable from the child. Support only the HTTP(S) behavior required by the sample, and reject unsupported protocols.
 
 - [ ] **Step 4: Add host integration probes**
 
-  Prove a harmless Python and pinned Node client inside an isolated network namespace can reach a public HTTPS test endpoint only through the Unix-socket broker relay, while loopback, private, link-local, multicast, metadata, DNS-rebound targets, redirects to blocked targets, and direct-network bypass fail. This does not enable the sample profiles; Task 3 must separately prove package/browser startup.
+  Prove an isolated process can reach a harmless public HTTPS endpoint through the broker but cannot reach loopback, private, link-local, multicast, metadata, or a direct-network bypass. If WSL2 cannot enforce this, the integration test must report unavailable and the profile remains disabled.
 
 - [ ] **Step 5: Run focused unit and integration tests**
 
@@ -117,7 +117,7 @@
 
 - [ ] **Step 1: Write unit tests for sandbox command construction and profile validation**
 
-  Assert Bubblewrap uses an isolated namespace, read-only minimal runtime/browser mounts, a private temporary directory, cleared environment, profile-only secrets, a local relay to the Unix egress broker, measured resource controls, bounded startup/call timeouts, and no user browser profile. Assert the capture-profile Edge wrapper forces the broker proxy and disables UDP/QUIC bypass. Reject unsupported controls and untrusted mounts.
+  Assert Bubblewrap uses an isolated namespace, read-only minimal runtime/browser mounts, a private temporary directory, cleared environment, profile-only secrets, egress broker-only network, measured resource controls, bounded startup/call timeouts, and no user browser profile. Reject unsupported controls and untrusted mounts.
 
 - [ ] **Step 2: Write pool lifecycle tests**
 
@@ -130,7 +130,7 @@
 
 - [ ] **Step 4: Implement the process factory using verified Linux controls**
 
-  Launch the pinned Node package and, only when present, Linux Edge runtime inside Bubblewrap. Apply only controls proven by Task 1; expose unsupported dimensions as unavailable. Do not use `npx -y` in a way that downloads or runs package install code outside the sandbox. Place the TCP-to-Unix relay inside the isolated network namespace and route the Edge wrapper through it. If Linux Edge or aggregate resource controls are absent, capture/search profiles remain unavailable.
+  Launch the pinned Node package and Edge runtime inside Bubblewrap. Apply only controls proven by Task 1; expose unsupported dimensions as unavailable. Do not use `npx -y` in a way that downloads or runs package install code outside the sandbox. Bind only the egress broker socket for outbound HTTP(S).
 
 - [ ] **Step 5: Implement profile-keyed pool leases, generation rollover, and teardown**
 
@@ -198,7 +198,7 @@
 
 **Interfaces:**
 - Consumes: profile IDs and measured bounds/defaults from Tasks 1 and 3; process-pool reconfigure API from Task 3.
-- Produces: `HarnessConfiguration.stdio_mcp_profiles: dict[StdioMcpProfileId, StdioMcpProfileResources]`, keyed by `web-screenshot-search` and `web-screenshot-capture`. `StdioMcpProfileResources` contains only measured/supported values for `cpu_quota_percent`, `memory_limit_bytes`, `process_limit`, `startup_timeout_seconds`, `tool_timeout_seconds`, `max_concurrent_calls`, and `pool_size`; a temporary-storage field is included only if Task 1 proves a hard host limit. If Task 1 cannot establish safe values, both entries remain unset and the UI reports them unavailable instead of showing speculative tunables. No API field can change tool mappings, mounts, network permissions, or secrets.
+- Produces: `HarnessConfiguration.stdio_mcp_profiles: dict[StdioMcpProfileId, StdioMcpProfileResources]`, keyed by `web-screenshot-search` and `web-screenshot-capture`. `StdioMcpProfileResources` contains only measured/supported values for `cpu_quota_percent`, `memory_limit_bytes`, `process_limit`, `startup_timeout_seconds`, `tool_timeout_seconds`, `max_concurrent_calls`, and `pool_size`; a temporary-storage field is included only if Task 1 proves a hard host limit. No API field can change tool mappings, mounts, network permissions, or secrets.
 
 - [ ] **Step 1: Add model and store tests**
 
@@ -249,7 +249,7 @@
 - [ ] **Step 2: Run sample integration tests and record measurements**
 
   Run: `.venv/bin/pytest -q tests/integration/test_stdio_mcp_sandbox.py`
-  Expected: PASS on a supported Linux host; on this WSL2 host, assert safe unavailable status and no process launch. Record any dimensions actually measured and retain unsupported CPU, aggregate memory, PID, storage, browser, and sample behavior as unavailable; never substitute unsandboxed execution. Do not label skipped sample operations as passing sample behavior.
+  Expected: PASS on supported Linux; unsupported WSL2 controls result in a safe unavailable profile, never unsandboxed execution. Record measured CPU, memory, PIDs, storage support, startup and call timing, concurrency, package/browser versions, and limitations without page content or secrets.
 
 - [ ] **Step 3: Update ADRs, roadmap, and test index**
 

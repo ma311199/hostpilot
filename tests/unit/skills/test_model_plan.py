@@ -3,6 +3,7 @@ import json
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import yaml
 from pydantic import ValidationError
@@ -17,6 +18,7 @@ from hostpilot.contracts import (
     TimeoutProfile,
     ToolDescriptor,
     ToolRetryClass,
+    ToolSideEffect,
     ToolType,
     TrustLevel,
 )
@@ -40,6 +42,7 @@ from hostpilot.skills.orchestration import (
     ExecutionPlan,
     OrchestratorPlanExecutor,
     PlanExecutionType,
+    PlanReadResultCache,
     PlanTask,
     PlanTaskCall,
     PlanTaskResult,
@@ -86,6 +89,130 @@ def request(
             ),
         ),
     )
+
+
+def scripted_tool_descriptor(name: str, tool_type: ToolType) -> ToolDescriptor:
+    schemas = {
+        "read_text_file": {
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+        "search_files": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "pattern": {"type": "string"},
+            },
+            "required": ["path", "pattern"],
+            "additionalProperties": False,
+        },
+        "write_text_file": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "content": {"type": "string"},
+            },
+            "required": ["path", "content"],
+            "additionalProperties": False,
+        },
+    }
+    read_only = name in {"read_text_file", "search_files"}
+    return ToolDescriptor(
+        name=name,
+        description=f"{name} workspace files",
+        access_summary="仅访问当前工作区。",
+        input_schema=schemas[name],
+        capabilities=frozenset({f"{name} workspace files"}),
+        tool_type=tool_type,
+        side_effect=ToolSideEffect.NONE if read_only else ToolSideEffect.POSSIBLE,
+        retry_class=None if read_only else ToolRetryClass.NON_IDEMPOTENT_WRITE,
+        trust_level=TrustLevel.HOST,
+        execution_env=ExecutionEnvironment.HOST,
+        timeout_profile=TimeoutProfile(timeout_seconds=5),
+    )
+
+
+async def run_scripted_tool_task(
+    *,
+    descriptor: ToolDescriptor,
+    responses: tuple[tuple[ModelToolCall, ...] | None, ...],
+    tool_call_budget: int,
+):
+    class ScriptedModel:
+        def __init__(self) -> None:
+            self.responses = list(responses)
+            self.requests = []
+            self.executor = None
+
+        async def complete(self, model_request):
+            self.requests.append(model_request)
+            if not self.responses:
+                return ModelResponse(
+                    text="done",
+                    token_usage=ModelTokenUsage(input_tokens=1, output_tokens=1, total_tokens=2),
+                )
+            tool_calls = self.responses.pop(0)
+            return ModelResponse(
+                text="done" if tool_calls is None else "",
+                tool_calls=tool_calls or (),
+                token_usage=ModelTokenUsage(input_tokens=1, output_tokens=1, total_tokens=2),
+            )
+
+    class StubToolProvider:
+        def __init__(self) -> None:
+            self.calls = []
+
+        async def call_tool(self, name, arguments, *, budget, confirmation_provider=None):
+            del confirmation_provider
+            budget.consume_tool_call(retrieval=descriptor.tool_type is ToolType.RETRIEVAL)
+            self.calls.append((name, dict(arguments)))
+            return {"tool_id": name, "arguments": dict(arguments)}
+
+    planned_request = request()
+    budget_context = planned_request.request_context.budget.context
+    budget = RequestBudget.start(
+        budget_context.model_copy(
+            update={
+                "limits": budget_context.limits.model_copy(
+                    update={
+                        "tool_calls": tool_call_budget,
+                        "retrieval_calls": tool_call_budget,
+                    }
+                )
+            }
+        )
+    )
+    planned_request = replace(
+        planned_request,
+        request_context=replace(planned_request.request_context, budget=budget),
+    )
+    model = ScriptedModel()
+    provider = StubToolProvider()
+    executor = GovernedPlanTaskExecutor(
+        model,
+        skills=None,
+        tool_provider=provider,
+        tool_descriptors={descriptor.name: descriptor},
+    )
+    model.executor = executor
+    task = PlanTask(
+        task_id="bounded_tool_task",
+        description=f"{descriptor.name} workspace files",
+        execution_type=PlanExecutionType.TOOL_TASK,
+        expected_output="Workspace evidence",
+    )
+    result = await executor.execute_task(
+        PlanTaskCall(
+            request=planned_request,
+            task=task,
+            dependencies={},
+            blackboard=BlackboardSnapshot(()),
+            idempotency_key="bounded-tool-task",
+        )
+    )
+    return result, provider, model, planned_request
 
 
 def write_skill_package(
@@ -661,6 +788,165 @@ def test_tool_task_react_agent_can_call_multiple_tools_in_one_task() -> None:
         ]
 
     asyncio.run(scenario())
+
+
+def test_tool_task_stops_before_exceeding_its_tool_call_limit() -> None:
+    calls = tuple(
+        ModelToolCall(f"read-{index}", "read_text_file", {"path": f"file-{index}.md"})
+        for index in range(11)
+    )
+    result, provider, _, planned_request = asyncio.run(
+        run_scripted_tool_task(
+            descriptor=scripted_tool_descriptor("read_text_file", ToolType.ACTION),
+            responses=(calls,),
+            tool_call_budget=20,
+        )
+    )
+
+    assert result.succeeded is False
+    assert result.error_code == "tool_task_read_call_limit_exceeded"
+    assert len(provider.calls) == 10
+    assert planned_request.request_context.budget.snapshot().usage.tool_calls == 10
+
+
+def test_tool_task_stops_after_its_search_call_limit() -> None:
+    calls = tuple(
+        ModelToolCall(f"search-{index}", "search_files", {"path": ".", "pattern": f"*.{index}"})
+        for index in range(6)
+    )
+    result, provider, _, planned_request = asyncio.run(
+        run_scripted_tool_task(
+            descriptor=scripted_tool_descriptor("search_files", ToolType.ACTION),
+            responses=(calls,),
+            tool_call_budget=20,
+        )
+    )
+
+    assert result.succeeded is False
+    assert result.error_code == "tool_task_search_limit_exceeded"
+    assert len(provider.calls) == 5
+    assert planned_request.request_context.budget.snapshot().usage.tool_calls == 5
+
+
+def test_tool_task_reuses_exact_duplicate_pure_read_result() -> None:
+    read_call = ModelToolCall("read-1", "read_text_file", {"path": "README.md"})
+    result, provider, model, planned_request = asyncio.run(
+        run_scripted_tool_task(
+            descriptor=scripted_tool_descriptor("read_text_file", ToolType.ACTION),
+            responses=((read_call,), (read_call,), None),
+            tool_call_budget=1,
+        )
+    )
+
+    assert result.succeeded is True
+    assert len(provider.calls) == 1
+    assert planned_request.request_context.budget.snapshot().usage.tool_calls == 1
+    assert any(
+        entry["outcome"] == "cached_read_only_result"
+        for entry in model.executor.tool_agent_diagnostics[0]["tool_calls"]
+    )
+    cached_result_messages = [
+        message.content for message in model.requests[2].messages if message.role.value == "tool"
+    ]
+    assert len(cached_result_messages) == 2
+    assert all("README.md" in content for content in cached_result_messages)
+
+
+def test_tool_tasks_share_exact_read_result_without_repeating_provider_call() -> None:
+    async def scenario() -> None:
+        class ScriptedModel:
+            def __init__(self) -> None:
+                self.responses = [
+                    (ModelToolCall("read-a", "read_text_file", {"path": "README.md"}),),
+                    None,
+                    (ModelToolCall("read-b", "read_text_file", {"path": "README.md"}),),
+                    None,
+                ]
+
+            async def complete(self, model_request):
+                del model_request
+                tool_calls = self.responses.pop(0)
+                return ModelResponse(
+                    text="done" if tool_calls is None else "",
+                    tool_calls=tool_calls or (),
+                    token_usage=ModelTokenUsage(input_tokens=1, output_tokens=1, total_tokens=2),
+                )
+
+        class CountingToolProvider:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def call_tool(self, name, arguments, *, budget, confirmation_provider=None):
+                del name, arguments, confirmation_provider
+                budget.consume_tool_call()
+                self.calls += 1
+                return "fixture file contents"
+
+        descriptor = scripted_tool_descriptor("read_text_file", ToolType.ACTION)
+        model = ScriptedModel()
+        provider = CountingToolProvider()
+        executor = GovernedPlanTaskExecutor(
+            model,
+            skills=None,
+            tool_provider=provider,
+            tool_descriptors={descriptor.name: descriptor},
+        )
+        planned_request = request()
+        cache = PlanReadResultCache()
+        results = []
+        for task_id in ("task-a", "task-b"):
+            call = SimpleNamespace(
+                request=planned_request,
+                task=PlanTask(
+                    task_id=task_id,
+                    description=f"{descriptor.name} workspace files for {task_id}",
+                    execution_type=PlanExecutionType.TOOL_TASK,
+                    expected_output="Workspace evidence",
+                ),
+                dependencies={},
+                blackboard=BlackboardSnapshot(()),
+                idempotency_key=task_id,
+                read_result_cache=cache,
+            )
+            results.append(await executor.execute_task(call))
+        await cache.close()
+
+        assert all(result.succeeded for result in results), [
+            result.error_code for result in results
+        ]
+        assert provider.calls == 1
+        assert planned_request.request_context.budget.snapshot().usage.tool_calls == 1
+        assert all(
+            result.output["tool_results"]
+            == [{"tool_id": "read_text_file", "result": "fixture file contents"}]
+            for result in results
+        )
+        assert any(
+            item["outcome"] == "cached_read_only_result"
+            for item in executor.tool_agent_diagnostics[1]["tool_calls"]
+        )
+
+    asyncio.run(scenario())
+
+
+def test_tool_task_does_not_reuse_side_effecting_call_results() -> None:
+    write_calls = tuple(
+        ModelToolCall(
+            f"write-{index}", "write_text_file", {"path": "report.md", "content": "report"}
+        )
+        for index in range(11)
+    )
+    result, provider, _, planned_request = asyncio.run(
+        run_scripted_tool_task(
+            descriptor=scripted_tool_descriptor("write_text_file", ToolType.ACTION),
+            responses=(write_calls, None),
+            tool_call_budget=20,
+        )
+    )
+
+    assert result.succeeded is True
+    assert len(provider.calls) == 11
+    assert planned_request.request_context.budget.snapshot().usage.tool_calls == 11
 
 
 def test_tool_candidate_retrieval_accepts_immutable_plan_input() -> None:

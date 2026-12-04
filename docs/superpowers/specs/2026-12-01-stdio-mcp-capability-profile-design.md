@@ -44,7 +44,7 @@ The configured sample currently exposes `web-screenshot_search_web` and `web-scr
 ## Architecture and boundaries
 
 - Code owns the trusted tool-ID-to-profile mapping and the profile's filesystem, network, credential, and isolation policy. Harness configuration stores only bounded, non-secret resource tunables for those known profiles: supported CPU/memory/PID/storage controls, startup and call timeouts, concurrency, and pool size. Values must be supported by measured Linux mechanisms; the UI cannot grant a new filesystem mount, network capability, secret, or profile.
-- The sample uses separate `web-screenshot-search` and `web-screenshot-capture` profiles. Search needs the pinned Node package and public egress; capture additionally needs a Linux browser runtime and browser subprocesses. Keeping them separate avoids granting browser runtime/process access to search. Measurements set each profile's resource defaults but do not merge their capability boundary.
+- The sample uses separate `web-screenshot-search` and `web-screenshot-capture` profiles. Search needs the pinned Node package and public egress; capture additionally needs the Edge runtime and browser subprocesses. Keeping them separate avoids granting browser runtime/process access to search. Measurements set each profile's resource defaults but do not merge their capability boundary.
 - Saving changed resource values validates them against profile-defined ranges and available host controls. The affected pool drains safely and is rebuilt with the new settings; in-flight calls retain their original process lease until completion or bounded cancellation. A failed rebuild leaves the profile unavailable rather than restoring an unsandboxed process.
 - The MCP connection layer continues to own protocol sessions and tool discovery. A profile-aware process manager owns process creation, reuse, health, cancellation, and cleanup. The Tool Registry and Policy Engine continue to authorize stable tool IDs before transport dispatch.
 - Discovery must not make tools callable until their profile assignment and sandbox readiness are validated. A server process may expose several tools, but a profile instance can dispatch only the tool IDs assigned to that profile.
@@ -78,10 +78,10 @@ Record measurement method, host/kernel/runtime versions, and limitations. Do not
 
 ## Open implementation decisions
 
-- Which package provisioning mechanism can pin `@jiyae/web-screenshot-mcp` and its transitive dependencies while executing install scripts only inside a controlled boundary. The cached sample currently searches only for Windows Edge paths; capture remains unavailable until a Linux-compatible browser and an explicitly reviewed adapter path are available.
+- Which package provisioning mechanism can pin `@jiyae/web-screenshot-mcp` and its transitive dependencies while executing install scripts only inside a controlled boundary.
 - How to provide the required Microsoft Edge binary/runtime to the isolated process without exposing the user's browser profile or allowing unrestricted host filesystem access.
 - Which egress policy is actually enforceable and useful for arbitrary screenshot URLs, including redirects and browser subrequests.
-- Which measured resource values and controls are supported for each of the two fixed profiles; resource values remain independently adjustable. Until the required controls and a sample baseline are verified on a host, keep both profiles unavailable and leave resource values unset.
+- Which measured resource values and controls are supported for each of the two fixed profiles; resource values remain independently adjustable.
 - Which resource controls are available in the target Linux deployment (namespaces, `prlimit`, cgroups, filesystem quotas) and the values justified by measurements.
 
 These decisions must be resolved in the implementation plan or by evidence from the sample before the corresponding profile is enabled. Unknown requirements remain unavailable rather than being granted broad host access.

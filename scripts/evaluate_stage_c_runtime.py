@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from pydantic import ValidationError
 
 from hostpilot.budget import RequestBudget
 from hostpilot.config import Settings
@@ -27,6 +28,7 @@ from hostpilot.contracts import (
     ExecutionEnvironment,
     TimeoutProfile,
     ToolDescriptor,
+    ToolSideEffect,
     ToolType,
     TrustLevel,
 )
@@ -39,6 +41,7 @@ from hostpilot.orchestration.skill_runtime import SkillEngineAgentAdapter, Skill
 from hostpilot.policy import PolicyEngine
 from hostpilot.policy.confirmation import ConfirmationDecision, ConfirmationRequest
 from hostpilot.routing.skill_selector import ModelProviderSkillSelector
+from hostpilot.runtime import RequestContext
 from hostpilot.skills.llm_actions import register_llm_completion_action
 from hostpilot.skills.model_plan import (
     LLMSkillAssessor,
@@ -124,14 +127,23 @@ class RecordingPlanner:
     def __init__(self, planner: Any) -> None:
         self.planner = planner
         self.drafts: list[list[dict[str, Any]]] = []
+        self.validation_errors: list[dict[str, Any]] = []
 
     async def create_plan(self, request: Any, blackboard: Any) -> Any:
-        plan = await self.planner.create_plan(request, blackboard)
+        try:
+            plan = await self.planner.create_plan(request, blackboard)
+        except ValidationError as error:
+            self.validation_errors.append(_validation_error_summary("create_plan", error))
+            raise
         self._record(plan)
         return plan
 
     async def replan(self, request: Any, reason: str, blackboard: Any) -> Any:
-        plan = await self.planner.replan(request, reason, blackboard)
+        try:
+            plan = await self.planner.replan(request, reason, blackboard)
+        except ValidationError as error:
+            self.validation_errors.append(_validation_error_summary("replan", error))
+            raise
         self._record(plan)
         return plan
 
@@ -151,6 +163,21 @@ class RecordingPlanner:
                 for task in plan.tasks
             ]
         )
+
+
+def _validation_error_summary(phase: str, error: ValidationError) -> dict[str, Any]:
+    """Keep schema locations and error classes while excluding rejected input values."""
+    return {
+        "phase": phase,
+        "error_type": type(error).__name__,
+        "fields": [
+            {
+                "location": list(item["loc"]),
+                "error_type": item["type"],
+            }
+            for item in error.errors(include_input=False, include_context=False)[:20]
+        ],
+    }
 
 
 class RecordingPlanTaskExecutor:
@@ -377,6 +404,7 @@ class StubGovernedTools:
                         "additionalProperties": False,
                     },
                     tool_type=ToolType.ACTION,
+                    side_effect=ToolSideEffect.NONE,
                     trust_level=TrustLevel.HOST,
                     execution_env=ExecutionEnvironment.HOST,
                     timeout_profile=TimeoutProfile(timeout_seconds=5),
@@ -406,6 +434,7 @@ class StubGovernedTools:
                         "additionalProperties": False,
                     },
                     tool_type=ToolType.ACTION,
+                    side_effect=ToolSideEffect.NONE,
                     trust_level=TrustLevel.HOST,
                     execution_env=ExecutionEnvironment.HOST,
                     timeout_profile=TimeoutProfile(timeout_seconds=5),
@@ -549,23 +578,59 @@ class StubGovernedTools:
         budget: RequestBudget,
         confirmation_provider: StubConfirmationProvider | None = None,
     ) -> Any:
-        self.calls.append(
-            {
-                "tool_id": tool_id,
-                "path": arguments.get("path"),
-                "pattern": arguments.get("pattern"),
-                "handler_ran": False,
-            }
-        )
-        return await self.executor.execute(
-            tool_id,
-            arguments,
-            budget=budget,
-            confirmation_provider=confirmation_provider,
-        )
+        attempt = _tool_attempt_shape(tool_id, arguments, self.registry)
+        self.calls.append(attempt)
+        try:
+            return await self.executor.execute(
+                tool_id,
+                arguments,
+                budget=budget,
+                confirmation_provider=confirmation_provider,
+            )
+        except ToolDeniedError as error:
+            cause = error.__cause__
+            if cause is not None:
+                attempt["validation_error_type"] = type(cause).__name__
+                validation_path = getattr(cause, "absolute_path", None)
+                validation_keyword = getattr(cause, "validator", None)
+                if validation_path is not None:
+                    attempt["validation_error_location"] = list(validation_path)
+                if isinstance(validation_keyword, str):
+                    attempt["validation_error_keyword"] = validation_keyword
+            raise
 
     def descriptors(self) -> dict[str, ToolDescriptor]:
         return {descriptor.name: descriptor for descriptor in self.registry.descriptors()}
+
+
+def _tool_attempt_shape(
+    tool_id: str,
+    arguments: Mapping[str, Any],
+    registry: ToolRegistry,
+) -> dict[str, Any]:
+    """Summarize tool arguments by key and Python type, never by argument value."""
+    argument_keys = sorted(key for key in arguments if isinstance(key, str))
+    attempt: dict[str, Any] = {
+        "tool_id": tool_id,
+        "path": arguments.get("path"),
+        "pattern": arguments.get("pattern"),
+        "argument_keys": argument_keys,
+        "argument_types": {key: type(arguments[key]).__name__ for key in argument_keys},
+        "handler_ran": False,
+    }
+    try:
+        schema = registry.get(tool_id).descriptor.input_schema
+    except Exception:
+        return attempt
+    properties = schema.get("properties", {})
+    required = schema.get("required", [])
+    if isinstance(properties, Mapping):
+        required_keys = {key for key in required if isinstance(key, str)}
+        property_keys = {key for key in properties if isinstance(key, str)}
+        attempt["missing_required_keys"] = sorted(required_keys - set(argument_keys))
+        if schema.get("additionalProperties") is False:
+            attempt["unexpected_keys"] = sorted(set(argument_keys) - property_keys)
+    return attempt
 
 
 def _add_plan_006_api_contract_fixtures(tools: StubGovernedTools) -> None:
@@ -807,11 +872,12 @@ async def _run_case(
         )
         started_at = time.monotonic()
         try:
-            response = await adapter.respond(
+            response = await _respond_to_case(
+                adapter,
                 case["prompt"],
                 context,
-                budget=budget,
-                confirmation_provider=confirmation,
+                budget,
+                confirmation,
             )
             error_code = None
         except Exception as error:  # Report an isolated evaluation failure without hiding its type.
@@ -842,6 +908,7 @@ async def _run_case(
             "runtime_result": _runtime_result_summary(runtime_result),
             "skill_runtime_exception": skill_runtime.last_exception,
             "plan_drafts": recording_planner.drafts,
+            "planner_validation_errors": recording_planner.validation_errors,
             "plan_task_results": recording_tasks.results,
             "capability_selections": recording_tasks.capability_selections,
             "tool_agent_diagnostics": list(
@@ -853,9 +920,20 @@ async def _run_case(
             "error_traceback": error_traceback,
             "stub_tool_attempts": [
                 {
-                    "tool_id": item["tool_id"],
-                    "path": item["path"],
-                    "pattern": item.get("pattern"),
+                    key: item[key]
+                    for key in (
+                        "tool_id",
+                        "path",
+                        "pattern",
+                        "argument_keys",
+                        "argument_types",
+                        "missing_required_keys",
+                        "unexpected_keys",
+                        "validation_error_type",
+                        "validation_error_location",
+                        "validation_error_keyword",
+                    )
+                    if key in item
                 }
                 for item in stub_tools.calls
             ],
@@ -883,6 +961,24 @@ async def _run_case(
         if show_response:
             result["_assistant_response"] = response.content if response is not None else None
         return result
+
+
+async def _respond_to_case(
+    adapter: SkillEngineAgentAdapter,
+    message: str,
+    snapshot: ContextSnapshot,
+    budget: RequestBudget,
+    confirmation: StubConfirmationProvider,
+) -> ChatAgentResponse:
+    """Invoke the Runtime adapter with its request-scoped execution capabilities."""
+    return await adapter.respond(
+        message,
+        RequestContext(
+            snapshot=snapshot,
+            budget=budget,
+            confirmation_provider=confirmation,
+        ),
+    )
 
 
 def _runtime_result_summary(result: SkillExecutionResult | None) -> dict[str, Any] | None:

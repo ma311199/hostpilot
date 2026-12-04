@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 import json
 import re
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -156,6 +156,7 @@ class PlanTaskCall:
     dependencies: Mapping[str, Any]
     blackboard: BlackboardSnapshot
     idempotency_key: str
+    read_result_cache: PlanReadResultCache | None = None
 
 
 @dataclass(frozen=True)
@@ -238,12 +239,138 @@ class InvalidPlanError(ValueError):
     """Raised when a generated plan is malformed or exceeds configured limits."""
 
 
+class PlanReadResultCache:
+    """Share exact pure-read results for the lifetime of one Plan execution."""
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._results: dict[tuple[str, str], Any] = {}
+        self._inflight: dict[tuple[str, str], asyncio.Task[Any]] = {}
+        self._disabled = False
+        self._closed = False
+
+    async def get_or_load(
+        self,
+        key: tuple[str, str],
+        loader: Callable[[], Awaitable[Any]],
+    ) -> tuple[Any, bool]:
+        """Return an exact result, coalescing concurrent loads; bool means reused."""
+        async with self._lock:
+            if self._closed:
+                raise RuntimeError("Plan read cache is closed")
+            if self._disabled:
+                task = None
+                owner = False
+            elif key in self._results:
+                return self._results[key], True
+            else:
+                task = self._inflight.get(key)
+                owner = task is None
+                if task is None:
+                    task = asyncio.create_task(self._load(key, loader))
+                    task.add_done_callback(self._consume_task_exception)
+                    self._inflight[key] = task
+
+        if task is None:
+            return await loader(), False
+        result = await asyncio.shield(task)
+        return result, not owner
+
+    async def disable(self) -> None:
+        """Stop future cache reuse and discard completed results."""
+        async with self._lock:
+            self._disabled = True
+            self._results.clear()
+
+    async def close(self) -> None:
+        """Disable the cache and cancel outstanding shared reads."""
+        async with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._disabled = True
+            self._results.clear()
+            pending = tuple(self._inflight.values())
+            self._inflight.clear()
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    async def _load(self, key: tuple[str, str], loader: Callable[[], Awaitable[Any]]) -> Any:
+        task = asyncio.current_task()
+        try:
+            result = await loader()
+        except BaseException:
+            async with self._lock:
+                if self._inflight.get(key) is task:
+                    self._inflight.pop(key)
+            raise
+
+        async with self._lock:
+            if self._inflight.get(key) is task:
+                self._inflight.pop(key)
+            if not self._disabled and not self._closed:
+                self._results[key] = result
+        return result
+
+    @staticmethod
+    def _consume_task_exception(task: asyncio.Task[Any]) -> None:
+        if not task.cancelled():
+            task.exception()
+
+
 def plan_complexity(goal: str) -> tuple[str, int]:
-    """Return a conservative complexity hint and suggested task ceiling."""
-    separators = len(re.findall(r"(?:\band\b|\bthen\b|并且|然后|之后|同时|；|;|\n)", goal, re.I))
-    if len(goal) <= 80 and separators <= 1:
+    """Return a complexity hint using connectors and action verbs across Chinese goals."""
+    separators = len(
+        re.findall(r"(?:\band\b|\bthen\b|并且|以及|及|与|然后|之后|同时|和|；|;|\n)", goal, re.I)
+    )
+    action = (
+        r"读取|阅读|搜索|查找|检查|扫描|分析|比较|对比|对照|规划|计划|总结|汇总|生成|"
+        r"编写|修改|验证|评估|审查|盘点|整理|提取|创建|部署|运行|测试|修复|转换|导出|"
+        r"解释|说明|讲解|汇报"
+    )
+    first_action = re.search(action, goal)
+    chinese_actions = int(first_action is not None)
+    if first_action is not None:
+        enumerated_action = re.compile(rf"、\s*(?:{action})")
+        enumerated_matches = list(enumerated_action.finditer(goal, first_action.end()))
+        counted_enumerations: set[int] = set()
+        cursor = first_action.end()
+        while enumeration := enumerated_action.match(goal, cursor):
+            counted_enumerations.add(enumeration.start())
+            cursor = enumeration.end()
+        following_action = re.compile(
+            rf"(?P<connector>然后|之后|随后|接着|最后|并且|以及|及|与|并|再|后|和|[，。；;\n])\s*"
+            rf"(?:请|再|继续)?\s*(?:{action})"
+        )
+        for match in following_action.finditer(goal):
+            if match.start() < first_action.end():
+                continue
+            if match.group("connector") in {"以及", "及", "与"} and not counted_enumerations:
+                continue
+            if match.group("connector") in {
+                "然后",
+                "之后",
+                "随后",
+                "接着",
+                "最后",
+                "并且",
+                "以及",
+                "及",
+                "与",
+                "并",
+                "再",
+                "后",
+            }:
+                counted_enumerations.update(
+                    item.start() for item in enumerated_matches if item.start() < match.start()
+                )
+            chinese_actions += 1
+        chinese_actions += len(counted_enumerations)
+    if len(goal) <= 80 and separators <= 1 and chinese_actions <= 2:
         return "simple", 2
-    if len(goal) <= 240 and separators <= 3:
+    if len(goal) <= 240 and separators <= 3 and chinese_actions <= 6:
         return "medium", 4
     return "complex", 6
 
@@ -295,20 +422,28 @@ class OrchestratorPlanExecutor:
             request,
             request_context=replace(context, plan_run_id=plan_run_id),
         )
+        read_result_cache = PlanReadResultCache()
         try:
-            result = await self._execute(request, resume_requested=resume_requested)
-        except asyncio.CancelledError:
-            await self._finalize_plan_run(request, "interrupted")
-            raise
-        state: PlanRunState = (
-            "completed"
-            if result.status is SkillExecutionStatus.COMPLETED
-            else "awaiting_reconciliation"
-            if result.output.get("error_code") == "remote_tool_outcome_unknown"
-            else "failed"
-        )
-        await self._finalize_plan_run(request, state)
-        return result
+            try:
+                result = await self._execute(
+                    request,
+                    resume_requested=resume_requested,
+                    read_result_cache=read_result_cache,
+                )
+            except asyncio.CancelledError:
+                await self._finalize_plan_run(request, "interrupted")
+                raise
+            state: PlanRunState = (
+                "completed"
+                if result.status is SkillExecutionStatus.COMPLETED
+                else "awaiting_reconciliation"
+                if result.output.get("error_code") == "remote_tool_outcome_unknown"
+                else "failed"
+            )
+            await self._finalize_plan_run(request, state)
+            return result
+        finally:
+            await read_result_cache.close()
 
     async def _finalize_plan_run(self, request: SkillExecutionRequest, state: PlanRunState) -> None:
         lifecycle = request.request_context.task_lifecycle
@@ -330,6 +465,7 @@ class OrchestratorPlanExecutor:
         request: SkillExecutionRequest,
         *,
         resume_requested: bool,
+        read_result_cache: PlanReadResultCache,
     ) -> SkillExecutionResult:
         task = request.payload.get("task_description")
         if not isinstance(task, str) or not task.strip():
@@ -685,6 +821,7 @@ class OrchestratorPlanExecutor:
                                             dependencies=MappingProxyType(dependencies),
                                             blackboard=board_snapshot,
                                             idempotency_key=key,
+                                            read_result_cache=read_result_cache,
                                         )
                                     )
                             except asyncio.CancelledError:
