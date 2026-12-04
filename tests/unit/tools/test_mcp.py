@@ -283,6 +283,23 @@ def test_builtin_tool_descriptors_mark_only_reads_as_side_effect_free() -> None:
     asyncio.run(scenario())
 
 
+def test_search_files_descriptor_explains_basename_globs_and_path_scope() -> None:
+    async def scenario() -> None:
+        provider = build_retrieval_mcp_provider(Settings())
+        await provider.start()
+        try:
+            descriptor = provider.registry.get("search_files").descriptor
+            properties = descriptor.input_schema["properties"]
+            assert "without '/' or '\\'" in descriptor.description
+            assert "relative directory" in descriptor.description
+            assert "without '/' or '\\'" in properties["pattern"]["description"]
+            assert "relative directory" in properties["path"]["description"]
+        finally:
+            await provider.aclose()
+
+    asyncio.run(scenario())
+
+
 def test_bounded_workspace_discovery_and_range_tools_use_governed_provider(tmp_path) -> None:
     async def scenario() -> None:
         (tmp_path / "large.txt").write_text("line-1\nline-2\n", encoding="utf-8")

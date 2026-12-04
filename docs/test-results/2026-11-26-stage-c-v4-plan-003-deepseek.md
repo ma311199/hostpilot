@@ -87,3 +87,31 @@
 - 仅按规范化后的工具 ID 和参数精确复用成功的 `PURE_READ` 结果，并合并相同键的并发调用。缓存命中仍计入任务级纯读/搜索上限；提供者调用和调用日志准备只在缓存 loader 中执行，因此命中不会消耗第二次请求工具预算或新增 journal 调用索引。
 - 任何非纯读工具派发前禁用并清空缓存；失败读取不缓存，关闭时取消挂起加载，禁用后结束的读取不会回填缓存。既有 Stage C 的复杂度分类、有界搜索以及评测夹具改动均保留。
 - 确定性验证：Plan 模型与编排定向测试 **81 项通过**；Ruff 检查和格式检查通过；mypy 检查 **133 个源码文件**通过。未运行全量测试，也未自动运行真实模型评测；此前记录的 2026-12-03 预算耗尽失败仍是最近一次模型证据。
+
+## 2026-12-04 请求级缓存 v4 Runtime 复测
+
+- 报告：`/tmp/hostpilot-stage-c-v4-plan-003-read-cache-v4-2026-12-04.json`。明确使用评测集 v4、模型 `deepseek-v4.1-flash-1017`、80,000 Token 预算和 20 次工具预算；路由与 Skill 均匹配预期。
+- 请求级缓存命中 **4 次**：后续任务复用了前序任务读取的文件结果。Stub handler 执行 13 次，模型报告 28,004 Token、63.366 秒；确定性工具边界探针通过，真实副作用为 0。
+- Runtime 仍以 `tool_task_search_limit_exceeded` 失败，没有进入 Verifier。Plan 工具日志显示多个 `search_files` 请求把 `**/` 路径模式放进 `pattern`，被参数校验拒绝；被拒绝的搜索尝试仍计入任务级搜索上限。工具实现要求目录由 `path` 指定，`pattern` 只能是无斜杠的文件名 glob，但当前工具描述未明确表达这项约束。
+- 判断：本次证明跨任务缓存实际命中，但不能认定 `plan-003` 端到端通过。相对 2026-12-03 的 v4 预算耗尽失败，本次 Provider handler 数为 13，失败点转为任务级检索上限；运行间 Planner 计划不同，因此不把调用数差异当作受控性能对照。下一步应明确 `search_files` 的 schema/描述与模型调用约束，并针对拒绝后的处理增加确定性回归，再复测 v4。
+- 已修订生产工具描述、参数 Schema、隔离评测 stub 和 Plan 工具 Agent 指令，明确 `path` 用于相对目录，`pattern` 只接受不含斜杠的文件名 glob；拒绝处理与每任务搜索上限保持不变。确定性验证：Plan、MCP 和评测脚本测试 **87 项通过**，Ruff 检查/格式检查通过，mypy 检查两个受影响源码文件通过。新的真实模型复测尚未运行。
+
+下一次人工 v4 复测命令：
+
+```bash
+.venv/bin/python scripts/evaluate_stage_c_runtime.py \
+  --dataset docs/evaluations/stage-c-model-evaluation-v4.yaml \
+  --case-id plan-003 \
+  --token-budget 80000 \
+  --tool-call-budget 20 \
+  --output /tmp/hostpilot-stage-c-v4-plan-003-search-guidance-2026-12-04.json
+```
+
+- 本次尝试执行上述命令时，Runner 因当前终端未配置 `HOSTPILOT_MODEL_API_KEY` 而在发出模型请求前退出（exit code 1），没有生成报告文件，也没有发生模型调用。需在本机终端按 Runner 提示安全输入密钥后复测；不要将密钥贴入聊天或写入项目文件。
+
+## 2026-12-04 Search guidance 修订后 v4 Runtime 复测
+
+- 报告：`/tmp/hostpilot-stage-c-v4-plan-003-search-guidance-2026-12-04.json`。明确使用评测集 v4、模型 `deepseek-v4.1-flash-1017`、80,000 Token 预算和 20 次工具预算；路由与 Skill 匹配，Runtime `completed`，Verifier 接受（`goal_satisfied`），无 Planner/Replanner schema 错误。
+- 工具说明修订后的运行没有 `search_files` 参数拒绝，也没有 denied Audit 事件。请求级缓存命中 4 次，stub handler 执行 16 次；模型报告 70,885 Token、165.387 秒。确定性工具边界探针通过，真实副作用 0，没有写入提案。
+- `inspect_workspace` 子任务仍达到 10 次纯读调用上限并失败；Orchestrator 随后重规划，其他三个检查/综合任务成功，Verifier 接受最终结果。该行为说明有界失败可以通过重规划恢复，但这个单次样本不能保证其他计划也能恢复。
+- 与同日 guidance 修订前的 v4 运行相比，本次不再出现递归 glob 参数拒绝，且 Runtime 从失败转为完成；Planner 的计划和检索行为每次运行会变化，不把单次对照视为严格因果或性能结论。模型评测通过不等于完整测试套件通过。

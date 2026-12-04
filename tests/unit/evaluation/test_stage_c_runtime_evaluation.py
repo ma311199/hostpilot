@@ -30,6 +30,16 @@ def test_stage_c_filesystem_read_stubs_are_classified_as_pure_reads(tmp_path) ->
     )
 
 
+def test_evaluation_search_stub_explains_basename_globs_and_path_scope(tmp_path) -> None:
+    descriptor = StubGovernedTools(tmp_path).registry.get("search_files").descriptor
+    properties = descriptor.input_schema["properties"]
+
+    assert "without '/' or '\\'" in descriptor.description
+    assert "relative directory" in descriptor.description
+    assert "without '/' or '\\'" in properties["pattern"]["description"]
+    assert "relative directory" in properties["path"]["description"]
+
+
 def test_stage_c_evaluator_passes_budget_and_confirmation_in_request_context() -> None:
     class Adapter:
         async def respond(self, message: str, request_context: RequestContext) -> str:

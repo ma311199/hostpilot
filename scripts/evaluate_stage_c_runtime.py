@@ -418,15 +418,30 @@ class StubGovernedTools:
             ToolRegistration(
                 descriptor=ToolDescriptor(
                     name="search_files",
-                    description="Search workspace file names with a bounded glob.",
+                    description=(
+                        "Search file names with a bounded file-name glob under an authorized "
+                        "directory. "
+                        "The pattern is a file-name glob without '/' or '\\'; "
+                        "put the relative directory in path."
+                    ),
                     access_summary=(
-                        "按文件名 glob 搜索隔离评测工作区中的文件；不读取内容，最多返回 100 项。"
+                        "pattern 仅接受不含斜杠的文件名 glob；用 path 指定相对目录。"
+                        "在隔离评测工作区内搜索，不读取内容，最多返回 100 项。"
                     ),
                     input_schema={
                         "type": "object",
                         "properties": {
-                            "pattern": {"type": "string"},
-                            "path": {"type": "string"},
+                            "pattern": {
+                                "type": "string",
+                                "description": "File-name glob without '/' or '\\'.",
+                            },
+                            "path": {
+                                "type": "string",
+                                "description": (
+                                    "Optional relative directory under the authorized workspace; "
+                                    "put directory components here, not in pattern."
+                                ),
+                            },
                             "max_results": {"type": "integer", "minimum": 1, "maximum": 100},
                             "max_depth": {"type": "integer", "minimum": 0, "maximum": 8},
                         },

@@ -1186,21 +1186,36 @@ def build_retrieval_mcp_provider(
         ToolRegistration(
             descriptor=ToolDescriptor(
                 name="search_files",
-                description="Search file names with a bounded glob under an authorized directory.",
+                description=(
+                    "Search file names with a bounded file-name glob under an authorized "
+                    "directory. "
+                    "The pattern is a file-name glob without '/' or '\\'; "
+                    "put the relative directory in path."
+                ),
                 tool_type=ToolType.ACTION,
                 side_effect=ToolSideEffect.NONE,
                 trust_level=TrustLevel.HOST,
                 execution_env=ExecutionEnvironment.NATIVE_SANDBOX,
                 timeout_profile=TimeoutProfile(timeout_seconds=5),
                 access_summary=(
-                    "按文件名 glob 搜索，最多 6 层、检查 5,000 项、返回 100 项；"
-                    "不跟随符号链接，路径遵循当前会话文件访问范围。"
+                    "pattern 仅接受不含斜杠的文件名 glob；用 path 指定相对目录。"
+                    "最多 6 层、检查 5,000 项、返回 100 项；不跟随符号链接，"
+                    "路径遵循当前会话文件访问范围。"
                 ),
                 input_schema={
                     "type": "object",
                     "properties": {
-                        "pattern": {"type": "string"},
-                        "path": {"type": "string"},
+                        "pattern": {
+                            "type": "string",
+                            "description": "File-name glob without '/' or '\\'.",
+                        },
+                        "path": {
+                            "type": "string",
+                            "description": (
+                                "Optional relative directory under the authorized workspace; "
+                                "put directory components here, not in pattern."
+                            ),
+                        },
                         "max_results": {"type": "integer", "minimum": 1, "maximum": 100},
                         "max_depth": {"type": "integer", "minimum": 0, "maximum": 8},
                     },

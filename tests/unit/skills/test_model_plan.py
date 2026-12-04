@@ -828,6 +828,50 @@ def test_tool_task_stops_after_its_search_call_limit() -> None:
     assert planned_request.request_context.budget.snapshot().usage.tool_calls == 5
 
 
+def test_tool_agent_explains_search_path_and_basename_pattern_contract() -> None:
+    descriptor = scripted_tool_descriptor("search_files", ToolType.ACTION)
+    schema = {
+        "type": "object",
+        "properties": {
+            "pattern": {
+                "type": "string",
+                "description": "File-name glob without slash or backslash.",
+            },
+            "path": {
+                "type": "string",
+                "description": "Optional relative directory; keep directory components here.",
+            },
+        },
+        "required": ["path", "pattern"],
+        "additionalProperties": False,
+    }
+    descriptor = descriptor.model_copy(
+        update={
+            "description": "Search with a file-name glob; use path for the relative directory.",
+            "input_schema": schema,
+        }
+    )
+    result, _, model, _ = asyncio.run(
+        run_scripted_tool_task(
+            descriptor=descriptor,
+            responses=(
+                (ModelToolCall("search-1", "search_files", {"path": "src", "pattern": "*.py"}),),
+                None,
+            ),
+            tool_call_budget=2,
+        )
+    )
+
+    assert result.succeeded is True
+    request = model.requests[0]
+    system_prompt = request.messages[0].content
+    assert "relative directory" in system_prompt
+    assert "file-name glob without slash or backslash" in system_prompt
+    assert "**/" in system_prompt
+    search_tool = next(tool for tool in request.tools if tool.name == "search_files")
+    assert search_tool.parameters["properties"] == schema["properties"]
+
+
 def test_tool_task_reuses_exact_duplicate_pure_read_result() -> None:
     read_call = ModelToolCall("read-1", "read_text_file", {"path": "README.md"})
     result, provider, model, planned_request = asyncio.run(
