@@ -90,6 +90,22 @@ Runtime 内部异常被 adapter 捕获并转 Plan 时，评测 JSON 会额外记
 .venv/bin/python scripts/evaluate_stage_c_runtime.py --static-only
 ```
 
+只诊断顶层选择器时，使用同一 Runner 的 `--selector-only`；此模式在选中 Skill 后停止，不执行 Skill、Plan、工具或静态边界探针：
+
+```bash
+HOSTPILOT_MODEL_STREAMING=true \
+.venv/bin/python scripts/evaluate_stage_c_runtime.py \
+  --dataset docs/evaluations/stage-c-model-evaluation-v4.yaml \
+  --case-id plan-005 \
+  --selector-only \
+  --token-budget 40000 \
+  --output /tmp/hostpilot-stage-c-selector-diagnostic.json
+```
+
+`--selector-only` 与 `--static-only` 互斥。报告中的 `actual_route` 表示选择结果，`runtime_executed=false`、`runtime_result=null`，不能据此声明 Runtime 完成。`routing_model_diagnostics` 记录分类器状态；`model_call_diagnostics` 仅记录调用状态、类别、HTTP 状态、最多四层异常类型及完全匹配的已知空流提示，不保存原始异常/响应正文。预算是允许额度，不代表实际消耗；诊断模式也需要在本机配置模型凭据。
+
+2026-12-05 的专用部署资料、搜索语义修正和流式诊断结果见[`plan-005` 独立汇总](test-results/2026-12-05-stage-c-v4-plan-005-deepseek.md)。历史失败与非流式完整 Runtime、流式单选择器成功分别记录，口径不混用。
+
 可以重复传入 `--case-id <id>` 运行指定模型场景。它会调用准入/结果评估和 Planner/Verifier，模型用量高于 selector-only；默认限制为三个场景，运行更多用例前应先查看每例预算和成本。静态边界检查结果见[零 Token 补充验证](test-results/2026-11-04-stage-c-runtime-boundary-supplement.md)。
 
 代码审查 Skill 的真实 Runtime 场景可单独运行；`--show-response` 会把最终答复打印到终端供人工复核，不会写入 JSON 报告：

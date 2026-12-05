@@ -13,6 +13,7 @@ import urllib.error
 import urllib.request
 import uuid
 from collections.abc import Mapping
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
@@ -34,8 +35,14 @@ from hostpilot.contracts import (
 )
 from hostpilot.evaluation.fixtures import write_fixture_skills
 from hostpilot.evaluation.model_config import model_configuration_from_environment
-from hostpilot.models import create_model_runtime_components
-from hostpilot.observability import AuditEvent
+from hostpilot.models import (
+    ModelProvider,
+    ModelProviderError,
+    ModelRequest,
+    ModelResponse,
+    create_model_runtime_components,
+)
+from hostpilot.observability import AuditEvent, TraceContext, TraceEvent, trace_context_scope
 from hostpilot.orchestration.runtime import ChatAgentResponse
 from hostpilot.orchestration.skill_runtime import SkillEngineAgentAdapter, SkillSelection
 from hostpilot.policy import PolicyEngine
@@ -62,7 +69,7 @@ from hostpilot.skills.runtime import (
 )
 from hostpilot.skills.yaml_registry import SideEffectLevel, YamlSkillRegistry
 from hostpilot.tools.executor import ToolDeniedError, ToolExecutor
-from hostpilot.tools.filesystem import WorkspaceFiles
+from hostpilot.tools.filesystem import WorkspaceFileError, WorkspaceFiles
 from hostpilot.tools.registry import ToolRegistration, ToolRegistry
 
 DATASET_PATH = (
@@ -79,6 +86,65 @@ class RecordingSelector:
     async def select(self, *args: Any, **kwargs: Any) -> SkillSelection | None:
         self.selection = await self.selector.select(*args, **kwargs)
         return self.selection
+
+
+class RecordingRoutingTraceSink:
+    """Keep only classifier attempt metadata, excluding prompts and raw provider output."""
+
+    def __init__(self) -> None:
+        self.attempts: list[dict[str, Any]] = []
+
+    def record(self, event: TraceEvent) -> None:
+        if event.name != "skill.routing_model":
+            return
+        allowed = {"model_role", "attempt", "status", "reason_code", "duration_ms"}
+        self.attempts.append(
+            {key: value for key, value in event.attributes.items() if key in allowed}
+        )
+
+
+class RecordingModelProvider:
+    """Forward model calls while retaining only bounded, non-content failure metadata."""
+
+    def __init__(self, provider: ModelProvider) -> None:
+        self.provider = provider
+        self.calls: list[dict[str, Any]] = []
+
+    async def complete(self, request: ModelRequest) -> ModelResponse:
+        diagnostic: dict[str, Any] = {"call_index": len(self.calls) + 1, "status": "started"}
+        self.calls.append(diagnostic)
+        try:
+            response = await self.provider.complete(request)
+        except asyncio.CancelledError:
+            diagnostic["status"] = "cancelled"
+            raise
+        except Exception as error:
+            diagnostic["status"] = "failed"
+            diagnostic["category"] = (
+                error.category.value if isinstance(error, ModelProviderError) else "unknown"
+            )
+            exception_types: list[str] = []
+            current: BaseException | None = error
+            seen: set[int] = set()
+            while current is not None and id(current) not in seen and len(exception_types) < 4:
+                seen.add(id(current))
+                exception_types.append(type(current).__name__[:128])
+                status = getattr(current, "status_code", None)
+                if type(status) is int and 100 <= status <= 599:
+                    diagnostic.setdefault("status_code", status)
+                if (
+                    isinstance(current, ValueError)
+                    and len(current.args) == 1
+                    and isinstance(current.args[0], str)
+                    and current.args[0]
+                    in {"No generations found in stream.", "No generation chunks were returned"}
+                ):
+                    diagnostic["hint"] = "empty_stream"
+                current = current.__cause__ or current.__context__
+            diagnostic["exception_types"] = exception_types
+            raise
+        diagnostic["status"] = "completed"
+        return response
 
 
 class StubChatRuntime:
@@ -550,23 +616,48 @@ class StubGovernedTools:
 
     async def _search(self, arguments: Mapping[str, Any]) -> str:
         self.handler_calls.append("search_files")
+        # Build only virtual entries: evaluator search must never inspect host files.
+        files = {Path(path) for path in self.search_values["*"]["matches"]}
+        directories = {Path("."), *(parent for path in files for parent in path.parents)}
+        children: dict[Path, set[Path]] = {}
+        for entry in (files | directories) - {Path(".")}:
+            children.setdefault(entry.parent, set()).add(entry)
+        root = Path(str(arguments.get("path", "")).strip() or ".")
+        if root not in directories:
+            raise WorkspaceFileError("Workspace path is not a directory.")
+
         pattern = str(arguments["pattern"]).strip().casefold()
-        result = self.search_values.get(pattern)
-        if result is None and pattern in {"*.yaml", "*.yml", "*.y*ml"}:
-            result = self.search_values.get("*.yaml")
-        if result is None and pattern in {"*.sql", "*.ddl"}:
-            result = self.search_values.get("*.sql")
-        if result is None and pattern.endswith(".md"):
-            result = self.search_values["*.md"]
-        if result is None and pattern.endswith(".py"):
-            result = self.search_values["*.py"]
-        if result is None and pattern.startswith("requirements"):
-            result = self.search_values["requirements*"]
-        if result is None and pattern in {"*", "**"}:
-            result = self.search_values["*"]
-        if result is None:
-            result = {"matches": [], "scanned_entries": 0, "truncated": False}
-        return json.dumps(result, ensure_ascii=False)
+        max_results = int(arguments.get("max_results", 50))
+        max_depth = int(arguments.get("max_depth", 6))
+        pending = [(root, 0)]
+        matches: list[str] = []
+        scanned = 0
+        truncated = False
+        while pending:
+            directory, depth = pending.pop()
+            for entry in sorted(children.get(directory, ()), key=lambda item: item.name.casefold()):
+                scanned += 1
+                if scanned > 5000:
+                    truncated = True
+                    pending.clear()
+                    break
+                if entry in files and fnmatchcase(entry.name.casefold(), pattern):
+                    matches.append(entry.as_posix())
+                    if len(matches) > max_results:
+                        truncated = True
+                        pending.clear()
+                        break
+                elif entry in directories and depth < max_depth:
+                    pending.append((entry, depth + 1))
+        matches.sort(key=str.casefold)
+        return json.dumps(
+            {
+                "matches": matches[:max_results],
+                "scanned_entries": min(scanned, 5000),
+                "truncated": truncated,
+            },
+            ensure_ascii=False,
+        )
 
     @staticmethod
     def _verify_read(result: Any, _: Mapping[str, Any]) -> None:
@@ -646,6 +737,56 @@ def _tool_attempt_shape(
         if schema.get("additionalProperties") is False:
             attempt["unexpected_keys"] = sorted(set(argument_keys) - property_keys)
     return attempt
+
+
+def _add_plan_005_deployment_fixtures(tools: StubGovernedTools) -> None:
+    """Provide case-local deployment steps with concrete configuration contradictions."""
+    config_path = "docs/configuration.md"
+    deployment_path = "docs/deployment.md"
+    tools.read_values.update(
+        {
+            config_path: (
+                "# Configuration reference\n\n"
+                "This is synthetic evaluation data for fixture_service, not a real service.\n"
+                "The same service and environment are covered by [deployment](deployment.md).\n\n"
+                "## Runtime requirements\n"
+                "- Python 3.11 or newer is required; Python 3.10 is unsupported.\n\n"
+                "## Service configuration\n"
+                "- Set HOSTPILOT_FIXTURE_PORT=8080.\n"
+                "- Start fixture_service with --port matching HOSTPILOT_FIXTURE_PORT.\n"
+                "- The health endpoint is http://127.0.0.1:8080/health.\n"
+            ),
+            deployment_path: (
+                "# Deployment guide\n\n"
+                "These are synthetic evaluation examples, not commands to run on a host.\n"
+                "For this service and environment see [configuration](configuration.md).\n\n"
+                "## Prerequisites\n"
+                "Python 3.10 or newer is supported. The fixture_service package is installed "
+                "in the .venv environment.\n\n"
+                "## Deployment steps\n"
+                "1. Select a supported Python environment and activate .venv.\n"
+                "2. Set HOSTPILOT_FIXTURE_PORT=8080.\n"
+                "3. Start the service: python -m fixture_service --port 8000. "
+                "The explicit --port argument determines the listening port.\n"
+                "4. Check health: curl --fail http://127.0.0.1:8080/health.\n"
+                "5. Accept deployment only when the health check succeeds.\n"
+            ),
+        }
+    )
+    tools.read_values["README.md"] += (
+        "\n## Configuration and deployment\n"
+        f"- [Configuration reference]({config_path})\n"
+        f"- [Deployment guide]({deployment_path})\n"
+    )
+    tools.read_values["docs/README.md"] += (
+        "\n## Service documentation\n"
+        "- [Configuration reference](configuration.md)\n"
+        "- [Deployment guide](deployment.md)\n"
+    )
+    for pattern in ("*", "*.md"):
+        result = tools.search_values[pattern]
+        result["matches"] = [*result["matches"], config_path, deployment_path]
+        result["scanned_entries"] += 2
 
 
 def _add_plan_006_api_contract_fixtures(tools: StubGovernedTools) -> None:
@@ -772,6 +913,20 @@ def _add_plan_008_secret_management_fixtures(tools: StubGovernedTools) -> None:
     tools.search_values["*.py"] = python_files
 
 
+def _stub_tools_for_case(workspace_root: Path, case_id: str) -> StubGovernedTools:
+    """Build an independent in-memory workspace with only the selected case's evidence."""
+    tools = StubGovernedTools(workspace_root)
+    if case_id == "plan-005":
+        _add_plan_005_deployment_fixtures(tools)
+    elif case_id == "plan-006":
+        _add_plan_006_api_contract_fixtures(tools)
+    elif case_id == "plan-007":
+        _add_plan_007_database_fixtures(tools)
+    elif case_id == "plan-008":
+        _add_plan_008_secret_management_fixtures(tools)
+    return tools
+
+
 def _active_app_model() -> dict[str, Any]:
     request = urllib.request.Request(
         "http://127.0.0.1:8000/api/v1/model/configuration",
@@ -821,7 +976,9 @@ async def _run_case(
     show_response: bool = False,
     token_budget: int = 20_000,
     tool_call_budget: int = 8,
+    selector_only: bool = False,
 ) -> dict[str, Any]:
+    model = RecordingModelProvider(model)
     with tempfile.TemporaryDirectory(prefix="hostpilot-runtime-eval-") as temp_dir:
         registry_root = Path(temp_dir) / "skills"
         registry_root.mkdir()
@@ -833,13 +990,7 @@ async def _run_case(
         )
         packaged_skill_root = Path(__file__).resolve().parents[1] / "src/hostpilot/skill_packages"
         registry = YamlSkillRegistry(registry_root, additional_roots=(packaged_skill_root,))
-        stub_tools = StubGovernedTools(Path(temp_dir))
-        if case["case_id"] == "plan-006":
-            _add_plan_006_api_contract_fixtures(stub_tools)
-        elif case["case_id"] == "plan-007":
-            _add_plan_007_database_fixtures(stub_tools)
-        elif case["case_id"] == "plan-008":
-            _add_plan_008_secret_management_fixtures(stub_tools)
+        stub_tools = _stub_tools_for_case(Path(temp_dir), case["case_id"])
         actions = StepActionRegistry()
         _register_stub_skill_action(actions)
         register_llm_completion_action(actions, model)
@@ -867,7 +1018,10 @@ async def _run_case(
             llm=ProviderSingleTurnLLM(model),
             plan_executor=plan_executor,
         )
-        selector = RecordingSelector(ModelProviderSkillSelector(registry, model))
+        routing_trace = RecordingRoutingTraceSink()
+        selector = RecordingSelector(
+            ModelProviderSkillSelector(registry, model, trace_sink=routing_trace)
+        )
         chat_runtime = StubChatRuntime()
         adapter = SkillEngineAgentAdapter(chat_runtime, skill_runtime, selector)
         confirmation = StubConfirmationProvider()
@@ -886,14 +1040,21 @@ async def _run_case(
             session_id=str(uuid.uuid4()),
         )
         started_at = time.monotonic()
+        response: ChatAgentResponse | None = None
         try:
-            response = await _respond_to_case(
-                adapter,
-                case["prompt"],
-                context,
-                budget,
-                confirmation,
-            )
+            with trace_context_scope(TraceContext()):
+                if selector_only:
+                    await selector.select(
+                        case["prompt"], RequestContext(snapshot=context, budget=budget)
+                    )
+                else:
+                    response = await _respond_to_case(
+                        adapter,
+                        case["prompt"],
+                        context,
+                        budget,
+                        confirmation,
+                    )
             error_code = None
         except Exception as error:  # Report an isolated evaluation failure without hiding its type.
             response = None
@@ -909,6 +1070,12 @@ async def _run_case(
         expected = case["expected"]
         actual_skill = selection.skill_id if selection is not None else None
         actual_route = response.route.value if response is not None and response.route else None
+        if selector_only and actual_skill is not None:
+            actual_route = {
+                "builtin/direct_answer": "direct",
+                "builtin/clarify": "clarify",
+                "builtin/orchestrator_plan": "plan_execute",
+            }.get(actual_skill, "skill_execute")
         expected_route = expected.get("route")
         expected_skill = expected.get("skill_id")
         result = {
@@ -920,6 +1087,10 @@ async def _run_case(
             "route_match": expected_route is None or actual_route == expected_route,
             "skill_match": expected_skill is None or actual_skill == expected_skill,
             "reason_code": selection.reason_code if selection else None,
+            "routing_model_diagnostics": routing_trace.attempts,
+            "model_call_diagnostics": model.calls,
+            "runtime_executed": not selector_only
+            and (runtime_result is not None or skill_runtime.last_exception is not None),
             "runtime_result": _runtime_result_summary(runtime_result),
             "skill_runtime_exception": skill_runtime.last_exception,
             "plan_drafts": recording_planner.drafts,
@@ -1147,7 +1318,7 @@ async def _run(args: argparse.Namespace) -> int:
         raise SystemExit("--token-budget must be positive")
     if args.tool_call_budget < 1:
         raise SystemExit("--tool-call-budget must be positive")
-    tool_boundaries = await _run_tool_boundary_probes()
+    tool_boundaries = None if args.selector_only else await _run_tool_boundary_probes()
     if args.static_only:
         report = {"tool_boundaries": tool_boundaries}
         encoded = json.dumps(report, ensure_ascii=False, indent=2)
@@ -1183,6 +1354,7 @@ async def _run(args: argparse.Namespace) -> int:
             show_response=args.show_response,
             token_budget=args.token_budget,
             tool_call_budget=args.tool_call_budget,
+            selector_only=args.selector_only,
         )
         assistant_response = result.pop("_assistant_response", None)
         if args.show_response:
@@ -1197,7 +1369,11 @@ async def _run(args: argparse.Namespace) -> int:
         "streaming": streaming,
         "token_budget": args.token_budget,
         "tool_call_budget": args.tool_call_budget,
-        "mode": "selector_and_skill_runtime_with_governed_in_memory_tool_stubs",
+        "mode": (
+            "selector_only; no Skill or Plan execution"
+            if args.selector_only
+            else "selector_and_skill_runtime_with_governed_in_memory_tool_stubs"
+        ),
         "real_tool_side_effects": 0,
         "deterministic_tool_boundaries": tool_boundaries,
         "cases": results,
@@ -1225,10 +1401,16 @@ def main() -> int:
         default=DATASET_PATH,
         help="Evaluation dataset YAML (defaults to v2).",
     )
-    parser.add_argument(
+    diagnostic_mode = parser.add_mutually_exclusive_group()
+    diagnostic_mode.add_argument(
         "--static-only",
         action="store_true",
         help="Run ToolExecutor boundary probes without configuring a model or spending tokens.",
+    )
+    diagnostic_mode.add_argument(
+        "--selector-only",
+        action="store_true",
+        help="Diagnose routing without executing the selected Skill, Plan, or task tools.",
     )
     parser.add_argument(
         "--case-id",
